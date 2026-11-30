@@ -2,3 +2,4 @@
 0002-fm350gl-disable-crashing-cpol-commands.patch
 0003-fm350gl-accept-extended-cops-scan-format.patch
 0004-modem-helpers-accept-two-digit-act-in-creg.patch
+0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch

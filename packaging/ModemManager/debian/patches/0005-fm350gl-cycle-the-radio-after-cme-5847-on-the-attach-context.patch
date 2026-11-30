@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paul Golmann <mail@pje-web.de>
+Date: Mon, 30 Nov 2026 22:30:00 +0100
+Subject: [PATCH] fm350gl: cycle the radio after the attach context is refused
+ with CME 5847
+
+Description: Cycle the radio after the attach context is refused with CME 5847
+ After some module starts, and after a USB re-enumeration without one, the
+ FM350-GL keeps an attach (initial EPS) bearer that +CGACT=1 on the same
+ context can't take over: every activation fails with +CME ERROR: 5847, for
+ minutes or until the module restarts. A radio off/on (+CFUN=4, +CFUN=1)
+ makes the module attach again with the context as the attempt left it
+ defined, and the next activation succeeds. The failing attempt still fails;
+ shortly afterwards the plugin cycles the radio once. At most two cycles,
+ ten minutes apart, between successful activations, never while another
+ bearer of the modem is connected and never on a modem that isn't enabled.
+ .
+ The generic modem has no radio-off step for this plugin, so disable/enable
+ and the initial EPS bearer setter can't do this cycle.
+ .
+ Not offered upstream yet.
+Author: Paul Golmann <mail@pje-web.de>
+Forwarded: no
+Last-Update: 2026-11-30
+
+See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.5, for the bench evidence.
+---
+  .../fm350gl/mm-broadband-bearer-fm350gl.c     |  12 +-
+  .../fm350gl/mm-broadband-modem-fm350gl.c      | 210 ++++++++++++++++++
+  .../fm350gl/mm-broadband-modem-fm350gl.h      |  14 ++
+  .../fm350gl/mm-modem-helpers-fm350gl.c        |  58 +++++
+  .../fm350gl/mm-modem-helpers-fm350gl.h        |  38 ++++
+  .../tests/test-modem-helpers-fm350gl.c        | 148 ++++++++++++
+  src/plugins/meson.build                       |   2 +-
+  7 files changed, 479 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
+index fcd24251..f2b6d27d 100644
+--- a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
+@@ -18,6 +18,7 @@
+ 
+ #include "mm-base-modem-at.h"
+ #include "mm-broadband-bearer-fm350gl.h"
++#include "mm-broadband-modem-fm350gl.h"
+ #include "mm-iface-modem-3gpp.h"
+ #include "mm-log-object.h"
+ #include "mm-modem-helpers.h"
+@@ -120,10 +121,17 @@ cgact_activate_ready (MMBaseModem  *modem,
+     g_autoptr(GError)  error = NULL;
+ 
+     ctx = g_task_get_task_data (task);
+-    if (!mm_base_modem_at_command_finish (modem, res, &error))
++    if (!mm_base_modem_at_command_finish (modem, res, &error)) {
++        /* The attempt fails either way; the modem may cycle the radio so
++         * the next one meets a fresh attach. */
++        if (mm_fm350gl_error_is_attach_refusal (error) && MM_IS_BROADBAND_MODEM_FM350GL (modem))
++            mm_broadband_modem_fm350gl_attach_refused (MM_BROADBAND_MODEM_FM350GL (modem), ctx->cid);
+         g_task_return_error (task, g_steal_pointer (&error));
+-    else
++    } else {
++        if (MM_IS_BROADBAND_MODEM_FM350GL (modem))
++            mm_broadband_modem_fm350gl_attach_activated (MM_BROADBAND_MODEM_FM350GL (modem));
+         g_task_return_pointer (task, g_object_ref (ctx->data), g_object_unref);
++    }
+     g_object_unref (task);
+ }
+ 
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+index 08015570..609f4b03 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+@@ -12,6 +12,7 @@
+ #include <config.h>
+ 
+ #include "mm-base-modem-at.h"
++#include "mm-bearer-list.h"
+ #include "mm-broadband-bearer-fm350gl.h"
+ #include "mm-broadband-modem-fm350gl.h"
+ #include "mm-iface-modem.h"
+@@ -277,6 +278,199 @@ create_bearer (MMIfaceModem        *self,
+         task);
+ }
+ 
++/*****************************************************************************/
++/* Re-attach after a refused attach-context activation
++ *
++ * When +CGACT=1 on the attach context fails with +CME ERROR: 5847, the
++ * connection attempt fails as before, and shortly afterwards the radio is
++ * turned off and on (+CFUN=4, +CFUN=1) so the module attaches again with the
++ * context as the attempt left it defined. The next attempt then activates
++ * it. No module restart, no context write, and nothing while another bearer
++ * of this modem is connected. At most MM_FM350GL_REATTACH_MAX_CYCLES cycles,
++ * MM_FM350GL_REATTACH_COOLDOWN_SECS apart, between successful activations;
++ * the count starts again with a new modem object. See the helpers. */
++
++/* Lets the failed attempt unwind before the radio goes off. */
++#define REATTACH_DELAY_SECS     2
++#define RADIO_ON_TRIES          3
++#define RADIO_ON_RETRY_SECS     3
++#define CFUN_TIMEOUT_SECS       15
++
++static void radio_on (MMBroadbandModemFm350gl *self);
++
++static void
++count_connected_bearer (MMBaseBearer *bearer,
++                        guint        *count)
++{
++    if (mm_base_bearer_get_status (bearer) == MM_BEARER_STATUS_CONNECTED)
++        (*count)++;
++}
++
++static guint
++count_connected_bearers (MMBroadbandModemFm350gl *self)
++{
++    g_autoptr(MMBearerList) list = NULL;
++    guint                   count = 0;
++
++    g_object_get (self, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
++    if (list)
++        mm_bearer_list_foreach (list, (MMBearerListForeachFunc) count_connected_bearer, &count);
++    return count;
++}
++
++static gboolean
++radio_on_retry_cb (MMBroadbandModemFm350gl *self)
++{
++    self->reattach_source_id = 0;
++    radio_on (self);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++radio_on_ready (MMBaseModem             *modem,
++                GAsyncResult            *res,
++                MMBroadbandModemFm350gl *self)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (mm_base_modem_at_command_finish (modem, res, &error)) {
++        mm_obj_msg (self, "radio back on; the module attaches again with the attach context as now defined");
++        self->reattach_pending = FALSE;
++        return;
++    }
++
++    if (self->reattach_radio_on_tries < RADIO_ON_TRIES) {
++        mm_obj_warn (self, "couldn't turn the radio back on (try %u of %u), retrying in %us: %s",
++                     self->reattach_radio_on_tries, RADIO_ON_TRIES, RADIO_ON_RETRY_SECS, error->message);
++        self->reattach_source_id = g_timeout_add_seconds_full (G_PRIORITY_DEFAULT,
++                                                               RADIO_ON_RETRY_SECS,
++                                                               (GSourceFunc) radio_on_retry_cb,
++                                                               g_object_ref (self),
++                                                               g_object_unref);
++        return;
++    }
++
++    mm_obj_warn (self, "couldn't turn the radio back on after %u tries: %s", RADIO_ON_TRIES, error->message);
++    self->reattach_pending = FALSE;
++}
++
++static void
++radio_on (MMBroadbandModemFm350gl *self)
++{
++    self->reattach_radio_on_tries++;
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CFUN=1",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) radio_on_ready,
++                              self);
++}
++
++static void
++radio_off_ready (MMBaseModem             *modem,
++                 GAsyncResult            *res,
++                 MMBroadbandModemFm350gl *self)
++{
++    g_autoptr(GError) error = NULL;
++
++    /* Whatever the answer, the radio must end up on. */
++    if (!mm_base_modem_at_command_finish (modem, res, &error))
++        mm_obj_warn (self, "radio off failed, turning it on again anyway: %s", error->message);
++    self->reattach_radio_on_tries = 0;
++    radio_on (self);
++}
++
++static gboolean
++reattach_cb (MMBroadbandModemFm350gl *self)
++{
++    MMModemState state = MM_MODEM_STATE_UNKNOWN;
++    guint        connected;
++
++    self->reattach_source_id = 0;
++
++    /* A modem that is being disabled or was disabled keeps its radio as it is. */
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    if (state < MM_MODEM_STATE_ENABLED) {
++        mm_obj_msg (self, "not cycling the radio: modem is %s", mm_modem_state_get_string (state));
++        self->reattach_pending = FALSE;
++        return G_SOURCE_REMOVE;
++    }
++
++    /* A bearer may have connected since the refusal was reported. */
++    connected = count_connected_bearers (self);
++    if (connected > 0) {
++        mm_obj_msg (self, "not cycling the radio: %s",
++                    mm_fm350gl_reattach_decision_get_string (MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED));
++        self->reattach_pending = FALSE;
++        return G_SOURCE_REMOVE;
++    }
++
++    self->reattach_cycles++;
++    self->reattach_last_us = g_get_monotonic_time ();
++    mm_obj_msg (self, "cycling the radio to re-attach (cycle %u of %u)",
++                self->reattach_cycles, MM_FM350GL_REATTACH_MAX_CYCLES);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CFUN=4",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) radio_off_ready,
++                              self);
++    return G_SOURCE_REMOVE;
++}
++
++void
++mm_broadband_modem_fm350gl_attach_refused (MMBroadbandModemFm350gl *self,
++                                           guint                    cid)
++{
++    MMFm350glReattachDecision decision;
++
++    decision = mm_fm350gl_reattach_decide (cid,
++                                           mm_broadband_modem_get_initial_eps_bearer_cid (MM_BROADBAND_MODEM (self)),
++                                           self->reattach_pending,
++                                           self->reattach_cycles,
++                                           self->reattach_last_us,
++                                           g_get_monotonic_time (),
++                                           count_connected_bearers (self));
++    switch (decision) {
++    case MM_FM350GL_REATTACH_RUN:
++        mm_obj_msg (self, "the module refused the attach context #%u (CME 5847); the radio cycles in %us",
++                    cid, REATTACH_DELAY_SECS);
++        self->reattach_pending = TRUE;
++        self->reattach_source_id = g_timeout_add_seconds_full (G_PRIORITY_DEFAULT,
++                                                               REATTACH_DELAY_SECS,
++                                                               (GSourceFunc) reattach_cb,
++                                                               g_object_ref (self),
++                                                               g_object_unref);
++        return;
++    case MM_FM350GL_REATTACH_SKIP_EXHAUSTED:
++        if (!self->reattach_exhausted_logged) {
++            mm_obj_msg (self, "the module still refuses the attach context #%u (CME 5847) after %u radio cycles; "
++                        "no more cycles until an activation succeeds",
++                        cid, self->reattach_cycles);
++            self->reattach_exhausted_logged = TRUE;
++        }
++        return;
++    case MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT:
++    case MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED:
++    case MM_FM350GL_REATTACH_SKIP_IN_PROGRESS:
++    case MM_FM350GL_REATTACH_SKIP_COOLDOWN:
++        mm_obj_dbg (self, "context #%u refused (CME 5847), not cycling the radio: %s",
++                    cid, mm_fm350gl_reattach_decision_get_string (decision));
++        return;
++    default:
++        g_assert_not_reached ();
++    }
++}
++
++void
++mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
++{
++    if (self->reattach_cycles > 0)
++        mm_obj_msg (self, "context activated after %u radio cycle(s)", self->reattach_cycles);
++    self->reattach_cycles = 0;
++    self->reattach_exhausted_logged = FALSE;
++}
++
+ /*****************************************************************************/
+ 
+ MMBroadbandModemFm350gl *
+@@ -321,10 +515,26 @@ mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
+ {
+ }
+ 
++static void
++dispose (GObject *object)
++{
++    MMBroadbandModemFm350gl *self = MM_BROADBAND_MODEM_FM350GL (object);
++
++    if (self->reattach_source_id) {
++        g_source_remove (self->reattach_source_id);
++        self->reattach_source_id = 0;
++    }
++
++    G_OBJECT_CLASS (mm_broadband_modem_fm350gl_parent_class)->dispose (object);
++}
++
+ static void
+ mm_broadband_modem_fm350gl_class_init (MMBroadbandModemFm350glClass *klass)
+ {
++    GObjectClass          *object_class = G_OBJECT_CLASS (klass);
+     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
+ 
++    object_class->dispose = dispose;
++
+     broadband_modem_class->enabling_modem_init = enabling_modem_init;
+ }
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+index babc65f8..2d31b8bc 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+@@ -26,6 +26,14 @@ typedef struct _MMBroadbandModemFm350glClass MMBroadbandModemFm350glClass;
+ 
+ struct _MMBroadbandModemFm350gl {
+     MMBroadbandModem parent;
++
++    /* Re-attach after a refused attach-context activation */
++    gboolean reattach_pending;
++    guint    reattach_cycles;
++    gint64   reattach_last_us;
++    gboolean reattach_exhausted_logged;
++    guint    reattach_radio_on_tries;
++    guint    reattach_source_id;
+ };
+ 
+ struct _MMBroadbandModemFm350glClass {
+@@ -41,4 +49,10 @@ MMBroadbandModemFm350gl *mm_broadband_modem_fm350gl_new (const gchar  *device,
+                                                           guint16       vendor_id,
+                                                           guint16       product_id);
+ 
++/* The bearer reports each activation of its context: refused with
++ * CME 5847, or activated. */
++void mm_broadband_modem_fm350gl_attach_refused   (MMBroadbandModemFm350gl *self,
++                                                  guint                    cid);
++void mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self);
++
+ #endif /* MM_BROADBAND_MODEM_FM350GL_H */
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+index 95ef0cfe..a6c37a19 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+@@ -505,3 +505,61 @@ mm_fm350gl_parse_cgcontrdp_response (const gchar  *response,
+ 
+     return g_steal_pointer (&info);
+ }
++
++/*****************************************************************************/
++/* Re-attach after a refused attach-context activation */
++
++gboolean
++mm_fm350gl_error_is_attach_refusal (const GError *error)
++{
++    /* ModemManager has no name for 5847, so the code survives only in the
++     * message of an UNKNOWN mobile equipment error. */
++    return (error &&
++            g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
++            g_strcmp0 (error->message, "Unknown mobile equipment error: 5847") == 0);
++}
++
++MMFm350glReattachDecision
++mm_fm350gl_reattach_decide (guint    cid,
++                            gint     initial_eps_cid,
++                            gboolean in_progress,
++                            guint    cycles,
++                            gint64   last_cycle_us,
++                            gint64   now_us,
++                            guint    connected_bearers)
++{
++    if (initial_eps_cid < 0 || cid != (guint) initial_eps_cid)
++        return MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT;
++    if (connected_bearers > 0)
++        return MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED;
++    if (in_progress)
++        return MM_FM350GL_REATTACH_SKIP_IN_PROGRESS;
++    if (cycles >= MM_FM350GL_REATTACH_MAX_CYCLES)
++        return MM_FM350GL_REATTACH_SKIP_EXHAUSTED;
++    if (cycles > 0 &&
++        (now_us < last_cycle_us ||
++         now_us - last_cycle_us < (gint64) MM_FM350GL_REATTACH_COOLDOWN_SECS * G_USEC_PER_SEC))
++        return MM_FM350GL_REATTACH_SKIP_COOLDOWN;
++    return MM_FM350GL_REATTACH_RUN;
++}
++
++const gchar *
++mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision)
++{
++    switch (decision) {
++    case MM_FM350GL_REATTACH_RUN:
++        return "run";
++    case MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT:
++        return "not the attach context";
++    case MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED:
++        return "another bearer is connected";
++    case MM_FM350GL_REATTACH_SKIP_IN_PROGRESS:
++        return "a radio cycle is already pending";
++    case MM_FM350GL_REATTACH_SKIP_EXHAUSTED:
++        return "radio cycles used up until an activation succeeds";
++    case MM_FM350GL_REATTACH_SKIP_COOLDOWN:
++        return "last radio cycle too recent";
++    default:
++        g_assert_not_reached ();
++    }
++}
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+index ae8dc850..99e3d15d 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+@@ -48,4 +48,42 @@ MMFm350glCgcontrdp *mm_fm350gl_parse_cgcontrdp_response (const gchar  *response,
+                                                          guint         cid,
+                                                          GError      **error);
+ 
++/* Re-attach after the module refuses the attach context.
++ *
++ * After some module starts (and after a USB re-enumeration without one) the
++ * FM350 keeps an attach (initial EPS) bearer that +CGACT=1,<cid> on that same
++ * cid can't take over: every activation fails with +CME ERROR: 5847, for
++ * minutes or until the module restarts. A radio off/on (+CFUN=4, +CFUN=1)
++ * makes the module attach again with the context as now defined, and the
++ * next activation succeeds. Bench-measured on 81600.0000.00.29.22.19. */
++#define MM_FM350GL_REATTACH_MAX_CYCLES    2
++#define MM_FM350GL_REATTACH_COOLDOWN_SECS 600
++
++typedef enum {
++    MM_FM350GL_REATTACH_RUN,
++    MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT,
++    MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED,
++    MM_FM350GL_REATTACH_SKIP_IN_PROGRESS,
++    MM_FM350GL_REATTACH_SKIP_EXHAUSTED,
++    MM_FM350GL_REATTACH_SKIP_COOLDOWN,
++} MMFm350glReattachDecision;
++
++/* TRUE only for the module's +CME ERROR: 5847, as ModemManager reports a
++ * code it has no name for. */
++gboolean                  mm_fm350gl_error_is_attach_refusal (const GError *error);
++
++/* cid: the context whose activation was refused. initial_eps_cid: the
++ * modem's attach context, or < 0 if unknown. cycles: radio cycles since the
++ * last successful activation. last_cycle_us: monotonic time of the last
++ * cycle (0 = none). connected_bearers: bearers of this modem that are
++ * connected now; a cycle would drop them. */
++MMFm350glReattachDecision mm_fm350gl_reattach_decide (guint    cid,
++                                                      gint     initial_eps_cid,
++                                                      gboolean in_progress,
++                                                      guint    cycles,
++                                                      gint64   last_cycle_us,
++                                                      gint64   now_us,
++                                                      guint    connected_bearers);
++const gchar              *mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision);
++
+ #endif /* MM_MODEM_HELPERS_FM350GL_H */
+diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+index af2caf52..f95e5ad7 100644
+--- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+@@ -11,6 +11,8 @@
+ #define _LIBMM_INSIDE_MM
+ #include <libmm-glib.h>
+ 
++#include "mm-error-helpers.h"
++#include "mm-serial-parsers.h"
+ #include "mm-modem-helpers-fm350gl.h"
+ 
+ static void
+@@ -344,6 +346,143 @@ test_parse_address (void)
+     g_assert_null (mm_fm350gl_parse_address ("1.2.3.256"));
+ }
+ 
++/*****************************************************************************/
++/* Re-attach after a refused attach-context activation */
++
++static GError *
++parse_final_response (const gchar *reply)
++{
++    gpointer           parser;
++    g_autoptr(GString) response = NULL;
++    GError            *error = NULL;
++
++    parser = mm_serial_parser_v1_new ();
++    response = g_string_new (reply);
++    g_assert_true (mm_serial_parser_v1_parse (parser, response, NULL, &error));
++    mm_serial_parser_v1_destroy (parser);
++    return error;
++}
++
++static void
++test_attach_refusal_from_modem_reply (void)
++{
++    g_autoptr(GError) refused = NULL;
++    g_autoptr(GError) other = NULL;
++    g_autoptr(GError) named = NULL;
++    g_autoptr(GError) ok = NULL;
++
++    /* What +CGACT=1,0 answers in the stuck state. */
++    refused = parse_final_response ("\r\n+CME ERROR: 5847\r\n");
++    g_assert_true (mm_fm350gl_error_is_attach_refusal (refused));
++
++    /* Another code ModemManager has no name for. */
++    other = parse_final_response ("\r\n+CME ERROR: 5848\r\n");
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (other));
++
++    /* A code ModemManager has a name for (30, no network service). */
++    named = parse_final_response ("\r\n+CME ERROR: 33\r\n");
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (named));
++
++    ok = parse_final_response ("\r\nOK\r\n");
++    g_assert_no_error (ok);
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (ok));
++}
++
++static void
++test_attach_refusal_error_shapes (void)
++{
++    g_autoptr(GError) refused = NULL;
++    g_autoptr(GError) core = NULL;
++    g_autoptr(GError) prefixed = NULL;
++
++    refused = mm_mobile_equipment_error_for_code (5847, NULL);
++    g_assert_true (mm_fm350gl_error_is_attach_refusal (refused));
++
++    /* Same text in another domain, or the code inside a longer message. */
++    core = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unknown mobile equipment error: 5847");
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (core));
++    prefixed = g_error_new_literal (MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN,
++                                    "Unknown mobile equipment error: 58470");
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (prefixed));
++
++    g_assert_false (mm_fm350gl_error_is_attach_refusal (NULL));
++}
++
++#define SEC(s) ((gint64) (s) * G_USEC_PER_SEC)
++
++static void
++test_reattach_first_refusal_runs (void)
++{
++    /* The attach context is cid 0 on this module; nothing connected. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 0, 0, SEC (100), 0), ==, MM_FM350GL_REATTACH_RUN);
++    /* Right after boot the monotonic clock is small; the first cycle has no cooldown. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 0, 0, SEC (1), 0), ==, MM_FM350GL_REATTACH_RUN);
++    /* Another module numbering its attach context differently. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (1, 1, FALSE, 0, 0, SEC (100), 0), ==, MM_FM350GL_REATTACH_RUN);
++}
++
++static void
++test_reattach_only_on_the_attach_context (void)
++{
++    /* A second context refused (seen with a second context on the same APN). */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (4, 0, FALSE, 0, 0, SEC (100), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT);
++    /* Attach context unknown. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, -1, FALSE, 0, 0, SEC (100), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_NOT_ATTACH_CONTEXT);
++}
++
++static void
++test_reattach_never_drops_a_connected_bearer (void)
++{
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 0, 0, SEC (100), 1), ==,
++                     MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED);
++    /* Even where it would otherwise run a second cycle. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 1, SEC (100), SEC (100 + 601), 2), ==,
++                     MM_FM350GL_REATTACH_SKIP_BEARER_CONNECTED);
++}
++
++static void
++test_reattach_one_at_a_time (void)
++{
++    /* Quick retries of the same connection while a cycle is pending. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, TRUE, 0, 0, SEC (100), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_IN_PROGRESS);
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, TRUE, 1, SEC (100), SEC (101), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_IN_PROGRESS);
++}
++
++static void
++test_reattach_cooldown_and_cap (void)
++{
++    gint64 first = SEC (500);
++
++    /* Still refused after the first cycle: the second waits for the cooldown. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 1, first, first + SEC (60), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_COOLDOWN);
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 1, first, first + SEC (MM_FM350GL_REATTACH_COOLDOWN_SECS) - 1, 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_COOLDOWN);
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 1, first, first + SEC (MM_FM350GL_REATTACH_COOLDOWN_SECS), 0), ==,
++                     MM_FM350GL_REATTACH_RUN);
++    /* A clock that went backwards never shortens the wait. */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, 1, first, first - SEC (1), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_COOLDOWN);
++    /* After the cap, nothing more until an activation succeeds (count reset). */
++    g_assert_cmpint (mm_fm350gl_reattach_decide (0, 0, FALSE, MM_FM350GL_REATTACH_MAX_CYCLES, first, first + SEC (86400), 0), ==,
++                     MM_FM350GL_REATTACH_SKIP_EXHAUSTED);
++    g_assert_cmpuint (MM_FM350GL_REATTACH_MAX_CYCLES, ==, 2);
++    g_assert_cmpuint (MM_FM350GL_REATTACH_COOLDOWN_SECS, ==, 600);
++}
++
++static void
++test_reattach_decision_strings (void)
++{
++    MMFm350glReattachDecision d;
++
++    for (d = MM_FM350GL_REATTACH_RUN; d <= MM_FM350GL_REATTACH_SKIP_COOLDOWN; d++)
++        g_assert_nonnull (mm_fm350gl_reattach_decision_get_string (d));
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -368,5 +507,14 @@ main (int argc, char **argv)
+     g_test_add_func ("/MM/fm350gl/cgcontrdp/empty", test_cgcontrdp_empty);
+     g_test_add_func ("/MM/fm350gl/cgcontrdp/invalid-address", test_cgcontrdp_invalid_address);
+ 
++    g_test_add_func ("/MM/fm350gl/reattach/refusal-from-modem-reply", test_attach_refusal_from_modem_reply);
++    g_test_add_func ("/MM/fm350gl/reattach/refusal-error-shapes", test_attach_refusal_error_shapes);
++    g_test_add_func ("/MM/fm350gl/reattach/first-refusal-runs", test_reattach_first_refusal_runs);
++    g_test_add_func ("/MM/fm350gl/reattach/only-attach-context", test_reattach_only_on_the_attach_context);
++    g_test_add_func ("/MM/fm350gl/reattach/never-drops-connected-bearer", test_reattach_never_drops_a_connected_bearer);
++    g_test_add_func ("/MM/fm350gl/reattach/one-at-a-time", test_reattach_one_at_a_time);
++    g_test_add_func ("/MM/fm350gl/reattach/cooldown-and-cap", test_reattach_cooldown_and_cap);
++    g_test_add_func ("/MM/fm350gl/reattach/decision-strings", test_reattach_decision_strings);
++
+     return g_test_run ();
+ }
+diff --git a/src/plugins/meson.build b/src/plugins/meson.build
+index 18000c7a..51b5e92d 100644
+--- a/src/plugins/meson.build
++++ b/src/plugins/meson.build
+@@ -481,7 +481,7 @@ if plugins_options['fm350gl']
+     'plugin': true,
+     'helper': {'sources': files('fm350gl/mm-modem-helpers-fm350gl.c'), 'include_directories': plugins_incs + [fm350gl_inc], 'c_args': common_c_args},
+     'module': {'sources': sources, 'include_directories': plugins_incs + [fm350gl_inc], 'c_args': common_c_args},
+-    'test': {'sources': files('fm350gl/tests/test-modem-helpers-fm350gl.c'), 'include_directories': fm350gl_inc, 'dependencies': libhelpers_dep},
++    'test': {'sources': files('fm350gl/tests/test-modem-helpers-fm350gl.c'), 'include_directories': plugins_incs + [fm350gl_inc], 'dependencies': libport_dep},
+   }}
+ 
+   plugins_udev_rules += files('fm350gl/77-mm-fm350gl.rules')

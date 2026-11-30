@@ -6,6 +6,8 @@ PATCH="$HERE/../ModemManager/debian/patches/0001-fm350gl-forward-port-rndis-bear
 CREG_PATCH_NAME="0004-modem-helpers-accept-two-digit-act-in-creg.patch"
 CREG_PATCH="$HERE/../ModemManager/debian/patches/$CREG_PATCH_NAME"
 SERIES="$HERE/../ModemManager/debian/patches/series"
+REATTACH_PATCH_NAME="0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch"
+REATTACH_PATCH="$HERE/../ModemManager/debian/patches/$REATTACH_PATCH_NAME"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -53,8 +55,38 @@ for t in test_creg_5gsa_registered_after_enable_sequence test_creg_5gsa_radio_on
 		fail "registration patch lost its replay test $t"
 done
 
+grep -Fxq "$REATTACH_PATCH_NAME" "$SERIES" ||
+	fail 'series lost the radio cycle that recovers the FM350 from CME 5847 on the attach context'
+[ -f "$REATTACH_PATCH" ] || fail "missing $REATTACH_PATCH_NAME"
+[ "$(tail -n 1 "$SERIES")" = "$REATTACH_PATCH_NAME" ] ||
+	fail "$REATTACH_PATCH_NAME must apply after the registration fix"
+# The refused activation is reported to the modem, which decides; the attempt still fails.
+grep -Fq '+        if (mm_fm350gl_error_is_attach_refusal (error) && MM_IS_BROADBAND_MODEM_FM350GL (modem))' "$REATTACH_PATCH" ||
+	fail 'FM350 bearer does not report a CME 5847 refusal to the modem'
+grep -Fq '+            mm_broadband_modem_fm350gl_attach_activated (MM_BROADBAND_MODEM_FM350GL (modem));' "$REATTACH_PATCH" ||
+	fail 'FM350 bearer does not reset the radio-cycle count after a successful activation'
+# Bounds: two cycles per run of refusals, ten minutes apart.
+grep -Fq '+#define MM_FM350GL_REATTACH_MAX_CYCLES    2' "$REATTACH_PATCH" ||
+	fail 'FM350 radio-cycle cap is no longer 2'
+grep -Fq '+#define MM_FM350GL_REATTACH_COOLDOWN_SECS 600' "$REATTACH_PATCH" ||
+	fail 'FM350 radio-cycle cooldown is no longer 600 s'
+# A radio cycle, not a module restart: CFUN=4 then CFUN=1, and never CFUN=15 or 1,1 here.
+grep -Fq '+                              "+CFUN=4",' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer turns the radio off with +CFUN=4'
+grep -Fq '+                              "+CFUN=1",' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer turns the radio on with +CFUN=1'
+if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$REATTACH_PATCH"; then
+	fail 'FM350 re-attach restarts the module instead of cycling the radio'
+fi
+for t in test_attach_refusal_from_modem_reply test_reattach_never_drops_a_connected_bearer \
+	test_reattach_cooldown_and_cap test_reattach_only_on_the_attach_context; do
+	grep -Fq "$t);" "$REATTACH_PATCH" || fail "radio-cycle patch lost its test $t"
+done
+
 printf 'PASS: FM350 patch preserves the hardware-required Z0 first-enable override\n'
 
 printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression test\n'
 
 printf 'PASS: series keeps the two-digit AcT registration fix, its replay and collision tests\n'
+
+printf 'PASS: series keeps the bounded radio cycle after CME 5847 on the attach context, and its tests\n'
