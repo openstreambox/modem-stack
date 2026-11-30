@@ -165,7 +165,7 @@ ModemManager 1.24.2 source, the first three of them BELABOX-derived:
    `43e09a768e3855f3afb93e517902c1e0e25ed676`.
 4. Two-digit AcT values (10 to 13) in the `+CREG`/`+CGREG`/`+CEREG` patterns and the NR TAC
    in `+CREG`/`+CGREG`, with replay and collision tests (openstreambox fork carry, see below).
-5. An fm350gl radio cycle (`+CFUN=4`, then the managed power-up) after the module refuses its
+5. An fm350gl radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) after the module refuses its
    attach context with `+CME ERROR: 5847`, bounded and under the operation lock, with unit
    tests (openstreambox fork carry, see below).
 
