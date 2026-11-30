@@ -266,7 +266,7 @@ Why the plugin does it, and how:
   2 s apart, still inside the same locked operation, so nothing else can interleave. With
   5 s per command the lock is held for at most 27 s, so a disable queued behind it finishes
   within mmcli's default 30 s. If `+CFUN?` still doesn't read 1, the plugin publishes the
-  power state it observed (low on `+CFUN: 4`, unknown when it couldn't read it) and stops;
+  power state it observed (low on `+CFUN: 4`, off on 0, unknown when it couldn't read it) and stops;
   the next enable, or a power-on request, then sends `+CFUN=1` even if its own state read
   fails. There's no retry loop of its own: one running outside the lock could undo a later
   disable or power-down. On the bench `+CFUN=1` always succeeded at the first try. There is
@@ -278,6 +278,10 @@ Why the plugin does it, and how:
   cycle. The units this targets run with the FCC lock mode off (`AT+GTFCCLOCKMODE?` reads 0);
   on a unit with the lock active and unlocked per start, the cycle relies on that measured
   retention.
+- Known limit: a user's `mmcli --disable` queued behind the cycle waits for it (at most
+  27 s, more if a network scan already holds the AT port), so mmcli's own 30 s client
+  timeout can expire first. ModemManager still completes the disable. A scan alone has the
+  same effect today.
 - A modem in this state has no connected bearer, so the cycle drops no traffic.
 
 Tests in `src/plugins/fm350gl/tests/` cover recognising the refusal from a module reply

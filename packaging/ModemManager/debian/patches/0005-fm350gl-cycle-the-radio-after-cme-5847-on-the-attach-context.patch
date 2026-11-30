@@ -30,13 +30,13 @@ Last-Update: 2026-11-30
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.5, for the bench evidence.
 ---
   .../fm350gl/mm-broadband-bearer-fm350gl.c     |  12 +-
-  .../fm350gl/mm-broadband-modem-fm350gl.c      | 485 ++++++++++++++++++
+  .../fm350gl/mm-broadband-modem-fm350gl.c      | 487 ++++++++++++++++++
   .../fm350gl/mm-broadband-modem-fm350gl.h      |  19 +
   .../fm350gl/mm-modem-helpers-fm350gl.c        |  57 ++
   .../fm350gl/mm-modem-helpers-fm350gl.h        |  38 ++
   .../tests/test-modem-helpers-fm350gl.c        | 149 ++++++
   src/plugins/meson.build                       |   2 +-
-  7 files changed, 759 insertions(+), 3 deletions(-)
+  7 files changed, 761 insertions(+), 3 deletions(-)
 
 diff --git a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
 index fcd24251..f2b6d27d 100644
@@ -71,7 +71,7 @@ index fcd24251..f2b6d27d 100644
  }
  
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index 08015570..05a96456 100644
+index 08015570..27bdc180 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -12,10 +12,13 @@
@@ -88,7 +88,7 @@ index 08015570..05a96456 100644
  #include "mm-modem-helpers-fm350gl.h"
  
  static void iface_modem_init (MMIfaceModemInterface *iface);
-@@ -277,6 +280,465 @@ create_bearer (MMIfaceModem        *self,
+@@ -277,6 +280,467 @@ create_bearer (MMIfaceModem        *self,
          task);
  }
  
@@ -112,8 +112,8 @@ index 08015570..05a96456 100644
 + *   failed and skip the command. +CFUN? must then read 1. The whole cycle,
 + *   retries included, runs inside one locked operation of at most 27 s. If
 + *   the radio still isn't on after RADIO_ON_TRIES tries, the published power
-+ *   state becomes what was observed (low on a definite +CFUN: 4, unknown
-+ *   when it couldn't be read), so the next enable or power-on request sends
++ *   state becomes what was observed (low on +CFUN: 4, off on 0, unknown when
++ *   it couldn't be read), so the next enable or power-on request sends
 + *   +CFUN=1 even if its own state read fails; the plugin doesn't keep trying.
 + * - It only runs on a modem that is registered: a disable resets the
 + *   registration, so a cycle still queued then does nothing.
@@ -289,6 +289,7 @@ index 08015570..05a96456 100644
 +    response = mm_base_modem_at_command_finish (modem, res, &error);
 +    if (response && mm_3gpp_parse_cfun_query_response (response, &state, &error) && state == 1) {
 +        mm_obj_msg (self, "radio back on; the module attaches again with the attach context as now defined");
++        publish_power_state (self, MM_MODEM_POWER_STATE_ON);
 +        reattach_finish (self);
 +        return;
 +    }
@@ -298,9 +299,10 @@ index 08015570..05a96456 100644
 +    else {
 +        g_autofree gchar *reason = g_strdup_printf ("+CFUN? reads %u", state);
 +
-+        /* 4 is RF off; 0 is minimum functionality, also off. */
++        /* The generic power-state reading: 4 is low, 0 is off. */
 +        radio_on_failed (self,
-+                         (state == 4 || state == 0) ? MM_MODEM_POWER_STATE_LOW : MM_MODEM_POWER_STATE_UNKNOWN,
++                         state == 4 ? MM_MODEM_POWER_STATE_LOW :
++                         state == 0 ? MM_MODEM_POWER_STATE_OFF : MM_MODEM_POWER_STATE_UNKNOWN,
 +                         reason);
 +    }
 +}
@@ -554,7 +556,7 @@ index 08015570..05a96456 100644
  /*****************************************************************************/
  
  MMBroadbandModemFm350gl *
-@@ -319,12 +781,35 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -319,12 +783,35 @@ iface_modem_init (MMIfaceModemInterface *iface)
  static void
  mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
  {
