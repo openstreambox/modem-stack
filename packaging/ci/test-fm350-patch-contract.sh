@@ -70,11 +70,19 @@ grep -Fq '+#define MM_FM350GL_REATTACH_MAX_CYCLES    2' "$REATTACH_PATCH" ||
 	fail 'FM350 radio-cycle cap is no longer 2'
 grep -Fq '+#define MM_FM350GL_REATTACH_COOLDOWN_SECS 600' "$REATTACH_PATCH" ||
 	fail 'FM350 radio-cycle cooldown is no longer 600 s'
-# A radio cycle, not a module restart: CFUN=4 then CFUN=1, and never CFUN=15 or 1,1 here.
+# A radio cycle, not a module restart: CFUN=4, then ModemManager's own power-up, verified with
+# +CFUN?, all under the modem's operation lock, with a re-probe if the radio stays off. Never
+# CFUN=15 or 1,1 here.
 grep -Fq '+                              "+CFUN=4",' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer turns the radio off with +CFUN=4'
-grep -Fq '+                              "+CFUN=1",' "$REATTACH_PATCH" ||
-	fail 'FM350 re-attach no longer turns the radio on with +CFUN=1'
+grep -Fq '+                                    MM_MODEM_POWER_STATE_ON,' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer turns the radio on through the managed power-up'
+grep -Fq '+                              "+CFUN?",' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer verifies that the radio is back on'
+grep -Fq '+    mm_base_modem_operation_lock (MM_BASE_MODEM (self),' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer holds the modem operation lock'
+grep -Fq '+    mm_base_modem_set_reprobe (MM_BASE_MODEM (self), TRUE);' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer re-probes a modem whose radio stays off'
 if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$REATTACH_PATCH"; then
 	fail 'FM350 re-attach restarts the module instead of cycling the radio'
 fi

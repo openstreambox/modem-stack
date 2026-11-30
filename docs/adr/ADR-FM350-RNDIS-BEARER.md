@@ -219,6 +219,13 @@ minutes, or until the module restarts. Bench measurements on one unit (firmware
   session on the IMS network needed the cycle after 3 of 4 starts. The FCC unlock state
   survives the cycle (`AT+GTFCCEFFSTATUS?` stays `2,1`). A module restart (`+CFUN=15`)
   doesn't help in the IMS case, because the next attach is the same.
+- **What the stuck state looks like, read with the modem inhibited:** `+CGDCONT: 0,"IP","<internet
+  APN>"` (the failed attempt wrote it), but `+CGCONTRDP=0` still reports the IMS APN for the
+  live context, and `+CGACT?` lists nothing. ModemManager had read cid 0 with an empty APN when
+  the module started. `+CGACT=0,0` is refused (`+CME ERROR: 54015`), so the attach context
+  can't be released host-side, and an inhibit with a re-probe doesn't clear it either. On one
+  start these three were tried in that order, and only the radio cycle cleared it; the modem
+  was connected 6 s later.
 
 What 5847 means isn't documented. The reading that fits every case: the module won't
 activate its attach context for the host while that context is held from an attach the
@@ -230,20 +237,31 @@ Why the plugin does it, and how:
 - ModemManager's own operations can't cycle the radio on this plugin. The generic modem
   has no radio-off step (`modem_power_down`), and the plugin adds none. So, reading the
   1.24.2 source, `mmcli --disable`/`--enable` never sends `+CFUN=4`, and
-  `--3gpp-set-initial-eps-bearer-settings` stops at its power-down step. A disable/enable
-  on a stuck unit indeed didn't clear the refusal. A host-side tool
+  `--3gpp-set-initial-eps-bearer-settings` stops at its power-down step. On the bench a
+  disable/enable cleared the state once, right after the profile's APN had been changed,
+  and didn't on two other starts; a power-state low/on was refused (low) and didn't help. A host-side tool
   would have to inhibit the modem to reach the AT port, which drops and re-probes it, and
   that comes close to the re-enumeration that causes the state.
 - The radio can't go off during the failing attempt: when registration drops while a
   bearer is connecting, ModemManager force-disconnects it. So the attempt fails as before
-  (the caller sees the same 5847), and 2 s later the modem sends `+CFUN=4`, then `+CFUN=1`.
-  The next connection attempt then meets a fresh attach.
-- Bounds: only for a refusal of the modem's attach (initial EPS) context; never while
-  another bearer of the modem is connected or while the modem isn't enabled; one cycle
-  at a time; at most two cycles, 600 s apart, between successful activations. The count
-  starts again with each new modem object (a module start or a re-enumeration). `+CFUN=1`
-  is sent even if `+CFUN=4` failed, and is retried up to three times, so the radio is
-  never left off. Each step is logged at message level.
+  (the caller sees the same 5847), and 2 s later the modem takes its operation lock, sends
+  `+CFUN=4` and turns the radio back on through ModemManager's own power-up, which reads
+  the real power state first. `+CFUN?` must then read 1. The next connection attempt then
+  meets a fresh attach.
+- Bounds: only for a refusal of the modem's attach (initial EPS) context; never while a
+  bearer of the modem is connected, and not while one is still connecting (it waits up to
+  20 s, then gives up until the next refusal); never on a modem that isn't enabled; one
+  cycle at a time; at most two cycles, 600 s apart, between successful activations. The
+  count starts again with each new modem object (a module start or a re-enumeration).
+- Ordering: the operation lock makes enable, disable and other locked operations wait for
+  the cycle, and the state is checked again once the lock is held. A successful activation
+  before the cycle has started cancels it. Connection attempts don't take the lock; one
+  that starts during the cycle is cut off by the registration loss, as it would be by any
+  radio change.
+- The radio is never left off: power-up runs even if `+CFUN=4` failed, and is tried three
+  times. If `+CFUN?` still doesn't read 1, the modem is re-probed, so it is enabled again
+  from scratch. Continuations stop once the modem object is disposed, and the lock is
+  always released. Each step is logged at message level.
 - A modem in this state has no connected bearer, so the cycle drops no traffic.
 
 Tests in `src/plugins/fm350gl/tests/` cover recognising the refusal from a module reply
