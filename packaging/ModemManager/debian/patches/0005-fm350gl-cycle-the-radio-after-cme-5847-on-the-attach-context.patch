@@ -12,9 +12,9 @@ Description: Cycle the radio after the attach context is refused with CME 5847
  makes the module attach again with the context as the attempt left it
  defined, and the next activation succeeds. The failing attempt still fails;
  shortly afterwards the plugin cycles the radio once, under the modem's
- operation lock, and +CFUN? must read 1 afterwards; failing that, +CFUN=1
- is retried every minute as its own locked operation while the modem stays
- enabled. At most two cycles, ten
+ operation lock, and +CFUN? must read 1 afterwards (three tries). If it
+ doesn't, the published power state is set to low, so the next enable or
+ power-on request turns the radio on. At most two cycles, ten
  minutes apart, between successful activations; never while a bearer of the
  modem is connected or connecting, and never on a modem that isn't enabled.
  .
@@ -29,13 +29,13 @@ Last-Update: 2026-11-30
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.5, for the bench evidence.
 ---
   .../fm350gl/mm-broadband-bearer-fm350gl.c     |  12 +-
-  .../fm350gl/mm-broadband-modem-fm350gl.c      | 501 ++++++++++++++++++
-  .../fm350gl/mm-broadband-modem-fm350gl.h      |  21 +
-  .../fm350gl/mm-modem-helpers-fm350gl.c        |  57 ++
+  .../fm350gl/mm-broadband-modem-fm350gl.c      | 463 ++++++++++++++++++
+  .../fm350gl/mm-broadband-modem-fm350gl.h      |  19 +
+  .../fm350gl/mm-modem-helpers-fm350gl.c        |  57 +++
   .../fm350gl/mm-modem-helpers-fm350gl.h        |  38 ++
   .../tests/test-modem-helpers-fm350gl.c        | 149 ++++++
   src/plugins/meson.build                       |   2 +-
-  7 files changed, 777 insertions(+), 3 deletions(-)
+  7 files changed, 737 insertions(+), 3 deletions(-)
 
 diff --git a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
 index fcd24251..f2b6d27d 100644
@@ -70,7 +70,7 @@ index fcd24251..f2b6d27d 100644
  }
  
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index 08015570..b7f5a414 100644
+index 08015570..3479b6f1 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -12,6 +12,7 @@
@@ -81,7 +81,7 @@ index 08015570..b7f5a414 100644
  #include "mm-broadband-bearer-fm350gl.h"
  #include "mm-broadband-modem-fm350gl.h"
  #include "mm-iface-modem.h"
-@@ -277,6 +278,483 @@ create_bearer (MMIfaceModem        *self,
+@@ -277,6 +278,445 @@ create_bearer (MMIfaceModem        *self,
          task);
  }
  
@@ -102,10 +102,11 @@ index 08015570..b7f5a414 100644
 + * - +CFUN=4 and +CFUN=1 are sent raw: the generic modem has no radio-off step
 + *   for this plugin, and its power-up is the same plain +CFUN=1 (no FCC
 + *   unlock path), but it would trust the cached "on" if its own state read
-+ *   failed and skip the command. +CFUN? must then read 1. After
-+ *   RADIO_ON_TRIES failed tries the lock is released and the radio-on is
-+ *   retried every RADIO_ON_SLOW_RETRY_SECS as its own locked operation, for
-+ *   as long as the modem stays enabled and valid.
++ *   failed and skip the command. +CFUN? must then read 1. The whole cycle,
++ *   retries included, runs inside one locked operation. If the radio still
++ *   isn't on after RADIO_ON_TRIES tries, the published power state is set to
++ *   low, so the next enable or power-on request sends +CFUN=1 even if its
++ *   own state read fails; the plugin itself doesn't keep trying.
 + * - Everything stops once the modem is being removed (its cancellable is
 + *   cancelled) or disposed; the lock is always released.
 + * - At most MM_FM350GL_REATTACH_MAX_CYCLES cycles, at least
@@ -118,18 +119,11 @@ index 08015570..b7f5a414 100644
 +#define REATTACH_MAX_DEFERRALS    10
 +#define RADIO_ON_TRIES            3
 +#define RADIO_ON_RETRY_SECS       3
-+#define RADIO_ON_SLOW_RETRY_SECS  60
 +#define CFUN_TIMEOUT_SECS         15
-+
-+typedef enum {
-+    STEP_CYCLE,    /* radio off, then on */
-+    STEP_RESTORE,  /* radio on only: an earlier cycle left it off */
-+} ReattachStep;
 +
 +static void     radio_on          (MMBroadbandModemFm350gl *self);
 +static gboolean radio_on_retry_cb (MMBroadbandModemFm350gl *self);
 +static gboolean reattach_cb       (MMBroadbandModemFm350gl *self);
-+static gboolean restore_cb        (MMBroadbandModemFm350gl *self);
 +
 +typedef struct {
 +    guint connected;
@@ -213,13 +207,26 @@ index 08015570..b7f5a414 100644
 +    }
 +}
 +
-+/* Ends the cycle or the restore: releases the operation lock if held. */
++/* Ends the cycle: releases the operation lock if held. */
 +static void
 +reattach_finish (MMBroadbandModemFm350gl *self)
 +{
 +    unlock (self);
 +    self->reattach_pending = FALSE;
-+    self->reattach_restoring = FALSE;
++}
++
++/* The radio may be off: say so, so that the next enable or power-on request
++ * powers it up instead of trusting a cached "on". */
++static void
++publish_power_low (MMBroadbandModemFm350gl *self)
++{
++    MmGdbusModem *skeleton = NULL;
++
++    g_object_get (self, MM_IFACE_MODEM_DBUS_SKELETON, &skeleton, NULL);
++    if (skeleton) {
++        mm_gdbus_modem_set_power_state (skeleton, MM_MODEM_POWER_STATE_LOW);
++        g_object_unref (skeleton);
++    }
 +}
 +
 +static void
@@ -238,13 +245,11 @@ index 08015570..b7f5a414 100644
 +        return;
 +    }
 +
-+    /* Give the lock back so enable, disable, inhibition or removal can run,
-+     * and keep trying as a separate operation. */
-+    mm_obj_warn (self, "radio not back on after %u tries (%s); retrying every %us",
-+                 self->reattach_radio_on_tries, reason, RADIO_ON_SLOW_RETRY_SECS);
-+    unlock (self);
-+    self->reattach_restoring = TRUE;
-+    schedule (self, RADIO_ON_SLOW_RETRY_SECS, (GSourceFunc) restore_cb);
++    mm_obj_warn (self, "radio not back on after %u tries (%s); power state set to low, "
++                 "the next enable or power-on turns it on",
++                 self->reattach_radio_on_tries, reason);
++    publish_power_low (self);
++    reattach_finish (self);
 +}
 +
 +static void
@@ -390,30 +395,12 @@ index 08015570..b7f5a414 100644
 +    if (self->reattach_operation_id < 0) {
 +        mm_obj_msg (self, "not touching the radio: %s", error->message);
 +        self->reattach_pending = FALSE;
-+        self->reattach_restoring = FALSE;
 +        return;
 +    }
 +
-+    if (self->reattach_step == STEP_CYCLE && self->reattach_cancelled) {
++    if (self->reattach_cancelled) {
 +        mm_obj_msg (self, "not cycling the radio: the context was activated meanwhile");
 +        reattach_finish (self);
-+        return;
-+    }
-+
-+    if (self->reattach_step == STEP_RESTORE) {
-+        MMModemState state = MM_MODEM_STATE_UNKNOWN;
-+
-+        /* Only removal or a disable ends the obligation (enable powers the
-+         * radio up by itself). A bearer proves nothing: one can be connecting
-+         * with the radio off. +CFUN=1 on a radio that is on changes nothing. */
-+        if (stopping (self) || !modem_enabled (self, &state)) {
-+            mm_obj_msg (self, "radio restore not needed any more: modem %s",
-+                        stopping (self) ? "is going away" : mm_modem_state_get_string (state));
-+            reattach_finish (self);
-+            return;
-+        }
-+        self->reattach_radio_on_tries = 0;
-+        radio_on (self);
 +        return;
 +    }
 +
@@ -441,33 +428,6 @@ index 08015570..b7f5a414 100644
 +                              self);
 +}
 +
-+static void
-+lock_for (MMBroadbandModemFm350gl *self,
-+          ReattachStep             step)
-+{
-+    self->reattach_step = step;
-+    mm_base_modem_operation_lock (MM_BASE_MODEM (self),
-+                                  MM_BASE_MODEM_OPERATION_PRIORITY_DEFAULT,
-+                                  step == STEP_CYCLE ? "fm350gl radio cycle" : "fm350gl radio restore",
-+                                  (GAsyncReadyCallback) operation_lock_ready,
-+                                  self);
-+}
-+
-+static gboolean
-+restore_cb (MMBroadbandModemFm350gl *self)
-+{
-+    MMModemState state;
-+
-+    self->reattach_source_id = 0;
-+    if (stopping (self) || !modem_enabled (self, &state)) {
-+        /* Removal ends it; enable powers the radio up again by itself. */
-+        reattach_finish (self);
-+        return G_SOURCE_REMOVE;
-+    }
-+    lock_for (self, STEP_RESTORE);
-+    return G_SOURCE_REMOVE;
-+}
-+
 +static gboolean
 +reattach_cb (MMBroadbandModemFm350gl *self)
 +{
@@ -489,7 +449,11 @@ index 08015570..b7f5a414 100644
 +        return G_SOURCE_REMOVE;
 +    }
 +
-+    lock_for (self, STEP_CYCLE);
++    mm_base_modem_operation_lock (MM_BASE_MODEM (self),
++                                  MM_BASE_MODEM_OPERATION_PRIORITY_DEFAULT,
++                                  "fm350gl radio cycle",
++                                  (GAsyncReadyCallback) operation_lock_ready,
++                                  self);
 +    return G_SOURCE_REMOVE;
 +}
 +
@@ -544,10 +508,8 @@ index 08015570..b7f5a414 100644
 +mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
 +{
 +    /* A cycle that hasn't taken the operation lock yet is no longer needed:
-+     * drop its timer, or tell the lock callback, which then ends it. A
-+     * radio restore is left alone: the radio can't be off if this succeeded,
-+     * and the restore stops by itself once it sees the bearer. */
-+    if (self->reattach_pending && !self->reattach_restoring && self->reattach_operation_id < 0) {
++     * drop its timer, or tell the lock callback, which then ends it. */
++    if (self->reattach_pending && self->reattach_operation_id < 0) {
 +        if (self->reattach_source_id) {
 +            g_source_remove (self->reattach_source_id);
 +            self->reattach_source_id = 0;
@@ -565,7 +527,7 @@ index 08015570..b7f5a414 100644
  /*****************************************************************************/
  
  MMBroadbandModemFm350gl *
-@@ -319,12 +797,35 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -319,12 +759,35 @@ iface_modem_init (MMIfaceModemInterface *iface)
  static void
  mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
  {
@@ -602,10 +564,10 @@ index 08015570..b7f5a414 100644
      broadband_modem_class->enabling_modem_init = enabling_modem_init;
  }
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
-index babc65f8..7b41ed87 100644
+index babc65f8..4aaece3c 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
-@@ -26,6 +26,21 @@ typedef struct _MMBroadbandModemFm350glClass MMBroadbandModemFm350glClass;
+@@ -26,6 +26,19 @@ typedef struct _MMBroadbandModemFm350glClass MMBroadbandModemFm350glClass;
  
  struct _MMBroadbandModemFm350gl {
      MMBroadbandModem parent;
@@ -621,13 +583,11 @@ index babc65f8..7b41ed87 100644
 +    gssize   reattach_operation_id;
 +    gboolean reattach_at_in_flight;
 +    gboolean reattach_cancelled;
-+    gboolean reattach_restoring;
-+    guint    reattach_step;
 +    gboolean reattach_disposed;
  };
  
  struct _MMBroadbandModemFm350glClass {
-@@ -41,4 +56,10 @@ MMBroadbandModemFm350gl *mm_broadband_modem_fm350gl_new (const gchar  *device,
+@@ -41,4 +54,10 @@ MMBroadbandModemFm350gl *mm_broadband_modem_fm350gl_new (const gchar  *device,
                                                            guint16       vendor_id,
                                                            guint16       product_id);
  

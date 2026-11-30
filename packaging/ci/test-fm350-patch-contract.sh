@@ -73,8 +73,9 @@ grep -Fq '+#define MM_FM350GL_REATTACH_MAX_CYCLES    2' "$REATTACH_PATCH" ||
 grep -Fq '+#define MM_FM350GL_REATTACH_COOLDOWN_SECS 600' "$REATTACH_PATCH" ||
 	fail 'FM350 radio-cycle cooldown is no longer 600 s'
 # A radio cycle, not a module restart: raw CFUN=4 and CFUN=1 (the managed power-up would trust
-# its cached "on" and skip the command), verified with +CFUN?, all under the modem's operation
-# lock, with a slow locked retry if the radio stays off. Never CFUN=15 or 1,1 here, and no re-probe (it can race an inhibition).
+# its cached "on" and skip the command), verified with +CFUN?, all inside one locked operation.
+# A radio that stays off is published as low power for the next enable; no retry loop outside
+# the lock, no re-probe (it can race an inhibition), never CFUN=15 or 1,1.
 grep -Fq '+                              "+CFUN=4",' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer turns the radio off with +CFUN=4'
 grep -Fq '+                              "+CFUN=1",' "$REATTACH_PATCH" ||
@@ -86,8 +87,11 @@ grep -Fq '+                              "+CFUN?",' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer verifies that the radio is back on'
 grep -Fq '+    mm_base_modem_operation_lock (MM_BASE_MODEM (self),' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer holds the modem operation lock'
-grep -Fq '+    schedule (self, RADIO_ON_SLOW_RETRY_SECS, (GSourceFunc) restore_cb);' "$REATTACH_PATCH" ||
-	fail 'FM350 re-attach no longer keeps trying to turn a radio that stays off back on'
+grep -Fq '+        mm_gdbus_modem_set_power_state (skeleton, MM_MODEM_POWER_STATE_LOW);' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer publishes low power when the radio stays off'
+if grep -Fq 'restore_cb' "$REATTACH_PATCH"; then
+	fail 'FM350 re-attach runs a radio restore outside the cycle, which can undo a disable'
+fi
 grep -Fq '+    cancellable = mm_base_modem_peek_cancellable (MM_BASE_MODEM (self));' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer stops when the modem is being removed'
 if grep -Fq '+    mm_base_modem_set_reprobe' "$REATTACH_PATCH"; then
