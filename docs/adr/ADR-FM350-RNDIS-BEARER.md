@@ -250,18 +250,25 @@ Why the plugin does it, and how:
   meets a fresh attach.
 - Bounds: only for a refusal of the modem's attach (initial EPS) context; never while a
   bearer of the modem is connected, and not while one is still connecting (it waits up to
-  20 s, then gives up until the next refusal); never on a modem that isn't enabled; one
+  20 s, also when it finds one only once the lock is held, then gives up until the next
+  refusal); never on a modem that isn't enabled and valid; one
   cycle at a time; at most two cycles, 600 s apart, between successful activations. The
   count starts again with each new modem object (a module start or a re-enumeration).
-- Ordering: the operation lock makes enable, disable and other locked operations wait for
-  the cycle, and the state is checked again once the lock is held. A successful activation
-  before the cycle has started cancels it. Connection attempts don't take the lock; one
+- Ordering: the operation lock makes enable, disable, inhibition and removal wait for the
+  cycle or abort it while it is queued, and the state is checked again once the lock is
+  held. A successful activation before the radio goes off cancels the cycle. Connection attempts don't take the lock; one
   that starts during the cycle is cut off by the registration loss, as it would be by any
   radio change.
-- The radio is never left off: power-up runs even if `+CFUN=4` failed, and is tried three
-  times. If `+CFUN?` still doesn't read 1, the modem is re-probed, so it is enabled again
-  from scratch. Continuations stop once the modem object is disposed, and the lock is
-  always released. Each step is logged at message level.
+- The radio isn't left off: power-up runs even if `+CFUN=4` failed, and is tried three
+  times. If `+CFUN?` still doesn't read 1, the lock is released and the power-up is retried
+  every 60 s as its own locked operation, for as long as the modem stays enabled and valid
+  (an enable powers it up anyway). There is no re-probe, which could race an inhibition.
+  Everything stops once the modem is being removed (its cancellable) or disposed, and the
+  lock is always released. Each step is logged at message level.
+- FCC lock: the power-up is a plain `+CFUN=1`; ModemManager's FCC unlock path isn't involved.
+  On the bench unit the unlock state survived the cycle. The units this targets run with the
+  FCC lock mode off (`AT+GTFCCLOCKMODE?` reads 0); on a unit with the lock active and unlocked
+  per start, the cycle relies on that measured retention.
 - A modem in this state has no connected bearer, so the cycle drops no traffic.
 
 Tests in `src/plugins/fm350gl/tests/` cover recognising the refusal from a module reply

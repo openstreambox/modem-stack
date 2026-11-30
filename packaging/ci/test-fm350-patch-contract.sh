@@ -58,7 +58,9 @@ done
 grep -Fxq "$REATTACH_PATCH_NAME" "$SERIES" ||
 	fail 'series lost the radio cycle that recovers the FM350 from CME 5847 on the attach context'
 [ -f "$REATTACH_PATCH" ] || fail "missing $REATTACH_PATCH_NAME"
-[ "$(tail -n 1 "$SERIES")" = "$REATTACH_PATCH_NAME" ] ||
+creg_line=$(grep -Fxn "$CREG_PATCH_NAME" "$SERIES" | cut -d: -f1)
+reattach_line=$(grep -Fxn "$REATTACH_PATCH_NAME" "$SERIES" | cut -d: -f1)
+[ "$reattach_line" -gt "$creg_line" ] ||
 	fail "$REATTACH_PATCH_NAME must apply after the registration fix"
 # The refused activation is reported to the modem, which decides; the attempt still fails.
 grep -Fq '+        if (mm_fm350gl_error_is_attach_refusal (error) && MM_IS_BROADBAND_MODEM_FM350GL (modem))' "$REATTACH_PATCH" ||
@@ -71,8 +73,8 @@ grep -Fq '+#define MM_FM350GL_REATTACH_MAX_CYCLES    2' "$REATTACH_PATCH" ||
 grep -Fq '+#define MM_FM350GL_REATTACH_COOLDOWN_SECS 600' "$REATTACH_PATCH" ||
 	fail 'FM350 radio-cycle cooldown is no longer 600 s'
 # A radio cycle, not a module restart: CFUN=4, then ModemManager's own power-up, verified with
-# +CFUN?, all under the modem's operation lock, with a re-probe if the radio stays off. Never
-# CFUN=15 or 1,1 here.
+# +CFUN?, all under the modem's operation lock, with a slow locked retry if the radio stays
+# off. Never CFUN=15 or 1,1 here, and no re-probe (it can race an inhibition).
 grep -Fq '+                              "+CFUN=4",' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer turns the radio off with +CFUN=4'
 grep -Fq '+                                    MM_MODEM_POWER_STATE_ON,' "$REATTACH_PATCH" ||
@@ -81,8 +83,13 @@ grep -Fq '+                              "+CFUN?",' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer verifies that the radio is back on'
 grep -Fq '+    mm_base_modem_operation_lock (MM_BASE_MODEM (self),' "$REATTACH_PATCH" ||
 	fail 'FM350 re-attach no longer holds the modem operation lock'
-grep -Fq '+    mm_base_modem_set_reprobe (MM_BASE_MODEM (self), TRUE);' "$REATTACH_PATCH" ||
-	fail 'FM350 re-attach no longer re-probes a modem whose radio stays off'
+grep -Fq '+    schedule (self, RADIO_ON_SLOW_RETRY_SECS, (GSourceFunc) restore_cb);' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer keeps trying to turn a radio that stays off back on'
+grep -Fq '+    cancellable = mm_base_modem_peek_cancellable (MM_BASE_MODEM (self));' "$REATTACH_PATCH" ||
+	fail 'FM350 re-attach no longer stops when the modem is being removed'
+if grep -Fq '+    mm_base_modem_set_reprobe' "$REATTACH_PATCH"; then
+	fail 'FM350 re-attach re-probes the modem, which can race an inhibition'
+fi
 if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$REATTACH_PATCH"; then
 	fail 'FM350 re-attach restarts the module instead of cycling the radio'
 fi
