@@ -253,7 +253,8 @@ Why the plugin does it, and how:
 - Bounds: only for a refusal of the modem's attach (initial EPS) context; never while a
   bearer of the modem is connected, and not while one is still connecting (it waits up to
   20 s, also when it finds one only once the lock is held, then gives up until the next
-  refusal); never on a modem that isn't enabled and valid; one
+  refusal); only on a modem that is enabled, valid and registered (a disable resets the
+  registration, so a cycle still queued then does nothing); one
   cycle at a time; at most two cycles, 600 s apart, between successful activations. The
   count starts again with each new modem object (a module start or a re-enumeration).
 - Ordering: the operation lock makes enable, disable, inhibition and removal wait for the
@@ -261,9 +262,11 @@ Why the plugin does it, and how:
   held. A successful activation before the radio goes off cancels the cycle. Connection
   attempts don't take the lock; one that starts during the cycle is cut off by the
   registration loss, as it would be by any radio change.
-- Turning the radio back on: `+CFUN=1` is sent even if `+CFUN=4` failed, and is tried three
-  times, 3 s apart, still inside the same locked operation, so nothing else can interleave.
-  If `+CFUN?` still doesn't read 1, the plugin publishes the power state as low and stops;
+- Turning the radio back on: `+CFUN=1` is sent even if `+CFUN=4` failed, and is tried twice,
+  2 s apart, still inside the same locked operation, so nothing else can interleave. With
+  5 s per command the lock is held for at most 27 s, so a disable queued behind it finishes
+  within mmcli's default 30 s. If `+CFUN?` still doesn't read 1, the plugin publishes the
+  power state it observed (low on `+CFUN: 4`, unknown when it couldn't read it) and stops;
   the next enable, or a power-on request, then sends `+CFUN=1` even if its own state read
   fails. There's no retry loop of its own: one running outside the lock could undo a later
   disable or power-down. On the bench `+CFUN=1` always succeeded at the first try. There is
