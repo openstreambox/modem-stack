@@ -62,9 +62,7 @@ the refusal.
 `0006-fm350gl-retry-the-radio-on-later-when-it-stays-off.patch` (2026-12-01) extends that
 cycle and is carried under the same waiver, on the same terms: if `+CFUN=1` fails twice after
 the cycle, the plugin tries the radio-on again up to three times, later and under the operation
-lock each time, while the modem stays enabled. It also gives the plugin a verified power-down
-(`+CFUN=4`), so a low-power request or a host's radio-off turns the radio off. Requirement 1 is
-the ADR, section 2.5.
+lock each time, while the modem stays enabled. Requirement 1 is the ADR, section 2.5.
 
 ## 2. Upstream-contribution-first
 

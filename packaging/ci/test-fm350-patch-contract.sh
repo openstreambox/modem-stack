@@ -156,18 +156,25 @@ grep -Fq '+    if (self->reattach_disable_seen)' "$RESTART_PATCH" ||
 grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, cancellable, callback, user_data);' "$RESTART_PATCH" ||
 	fail 'FM350 disable hook no longer chains up, so a disable would never complete'
 # No state changes of its own: a managed disable and enable can override a host's radio-off.
-if grep -Eq '^\+.*mm_base_modem_(disable|enable) \(' "$RESTART_PATCH" ||
-	grep -E '^\+.*->(enable|disable) \(' "$RESTART_PATCH" | grep -Fvq 'parent_class)->disable (self, cancellable, callback, user_data);'; then
+if grep -Eq '^\+.*mm_base_modem_(disable|enable)[[:space:]]*\(' "$RESTART_PATCH" ||
+	grep -E '^\+.*->[[:space:]]*(enable|disable)[[:space:]]*\(' "$RESTART_PATCH" |
+	grep -Fvq 'parent_class)->disable (self, cancellable, callback, user_data);'; then
 	fail 'FM350 later radio-on tries disable or enable the modem, which can override a host radio-off'
 fi
-# A verified power-down, so low power (and a host radio-off) turns the radio off.
-grep -Fq '+    iface->modem_power_down = modem_power_down;' "$RESTART_PATCH" ||
-	fail 'FM350 plugin lost its power-down, so low power leaves the radio on'
-power_down=$(awk '/^\+modem_power_down \(/,/^\+}/' "$RESTART_PATCH")
-printf '%s\n' "$power_down" | grep -Fq '+                              "+CFUN=4",' ||
-	fail 'FM350 power-down no longer sends +CFUN=4'
-grep -Fq '+    else if (state != 4)' "$RESTART_PATCH" ||
-	fail 'FM350 power-down no longer checks that +CFUN? reads 4'
+# A disable drops a try that is still waiting, so it can't hold back a new cycle after the next enable.
+modem_disable=$(awk '/^\+modem_disable \(/,/^\+}/' "$RESTART_PATCH")
+for want in '    if (fm350->reattach_pending && fm350->reattach_operation_id < 0 && fm350->reattach_source_id) {' \
+	'        g_source_remove (fm350->reattach_source_id);' '        fm350->reattach_pending = FALSE;'; do
+	printf '%s\n' "$modem_disable" | grep -Fq "+$want" ||
+		fail "FM350 disable no longer drops a waiting radio-on try: $want"
+done
+# An activation ends the tries, also one that lands while a try holds the lock.
+grep -A3 -F '+    } else if (self->reattach_pending) {' "$RESTART_PATCH" |
+	grep -Fq '+        self->reattach_cancelled = TRUE;' ||
+	fail 'FM350 activation during a held cycle or try no longer stops further tries'
+grep -A1 -F '+    if (self->reattach_cancelled) {' "$RESTART_PATCH" |
+	grep -Fq '+        mm_obj_msg (self, "radio not back on (%s); power state set to %s; no later try: "' ||
+	fail 'FM350 radio-on no longer stands down after an activation during the operation'
 if grep -Fq '+    mm_base_modem_set_reprobe' "$RESTART_PATCH"; then
 	fail 'FM350 later radio-on tries re-probe the modem, which can race an inhibition'
 fi

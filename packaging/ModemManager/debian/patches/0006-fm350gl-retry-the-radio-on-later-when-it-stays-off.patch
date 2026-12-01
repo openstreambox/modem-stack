@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Paul Golmann <mail@pje-web.de>
 Date: Tue, 1 Dec 2026 05:00:00 +0100
 Subject: [PATCH] fm350gl: try the radio-on again later when the radio stays
- off after the cycle, and power the radio down on request
+ off after the cycle
 
 Description: Try the radio-on again later when the radio stays off
  If both +CFUN=1 tries after the radio cycle fail, the modem stays enabled
@@ -14,19 +14,17 @@ Description: Try the radio-on again later when the radio stays off
  most). The radio-on is then tried again 30 s, 2 min and 10 min after each
  failure, every try a new locked operation of at most 10 s: one +CFUN=1,
  then +CFUN? must read 1. At most three such tries between successful
- activations; an activation meanwhile ends them. The modem stays enabled
- throughout, so a disable from the host reaches ModemManager as usual; any
- disable after the cycle ends the tries and drops a waiting one, also when a
- failed Bearer.Connect has lifted the disabled modem back to "enabled". A
- try drops nothing: no bearer can be connected while the radio is off. After
- the last one the modem stays without radio until a disable and enable or a
- module restart, as before.
+ activations; an activation, even one that lands while a try holds the
+ lock, ends them. The modem stays enabled throughout, so a disable from the
+ host reaches ModemManager as usual; any disable after the cycle ends the
+ tries and drops a waiting one, also when a failed Bearer.Connect has lifted
+ the disabled modem back to "enabled". A try drops nothing: no bearer can be
+ connected while the radio is off. After the last one the modem stays
+ without radio until a disable and enable or a module restart, as before.
  .
- The plugin also gets a power-down step: +CFUN=4, then +CFUN? must read 4.
- Without it SetPowerState(LOW) was refused whenever the radio was on, so a
- host's radio-off (NetworkManager disables the modem, then asks for low
- power) left the FM350 transmitting; with the later tries that could also
- follow a try that had just turned the radio on.
+ Known limit, unchanged by this patch: the plugin has no power-down, so a
+ host's radio-off (disable, then low power) leaves an FM350 radio on. A try
+ that turns the radio on just before such a request ends the same way.
  .
  A managed disable and enable was considered instead of the tries: it shows
  the modem as disabled for a few seconds, NetworkManager skips a radio-off
@@ -40,25 +38,19 @@ Last-Update: 2026-12-01
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.5, for the design and the
 simulated runs.
 ---
-  src/plugins/fm350gl/mm-broadband-modem-fm350gl.c  | 263 ++++++++++++++++++--
+  src/plugins/fm350gl/mm-broadband-modem-fm350gl.c  | 185 ++++++++++++++++++--
   src/plugins/fm350gl/mm-broadband-modem-fm350gl.h  |   5 +
-  src/plugins/fm350gl/mm-modem-helpers-fm350gl.c    |  23 ++
-  src/plugins/fm350gl/mm-modem-helpers-fm350gl.h    |  13 +
-  .../fm350gl/tests/test-modem-helpers-fm350gl.c    |  24 ++
-  5 files changed, 308 insertions(+), 20 deletions(-)
+  src/plugins/fm350gl/mm-modem-helpers-fm350gl.c    |  23 +++
+  src/plugins/fm350gl/mm-modem-helpers-fm350gl.h    |  13 ++
+  .../fm350gl/tests/test-modem-helpers-fm350gl.c    |  24 +++
+  5 files changed, 232 insertions(+), 18 deletions(-)
 
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index 689ba42..2c08906 100644
+index 689ba42..893f88a 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-@@ -294,17 +294,27 @@ create_bearer (MMIfaceModem        *self,
-  * - It never runs while a bearer of this modem is connected. While one is
-  *   connecting it waits (also when that is found only once the lock is
-  *   held); a successful activation before the radio goes off cancels it.
-- * - +CFUN=4 and +CFUN=1 are sent raw: the generic modem has no radio-off step
-- *   for this plugin, and its power-up is the same plain +CFUN=1 (no FCC
-+ * - +CFUN=4 and +CFUN=1 are sent raw: the modem's power-down needs it
-+ *   disabled first, and its power-up is the same plain +CFUN=1 (no FCC
+@@ -298,13 +298,23 @@ create_bearer (MMIfaceModem        *self,
+  *   for this plugin, and its power-up is the same plain +CFUN=1 (no FCC
   *   unlock path), but it would trust the cached "on" if its own state read
   *   failed and skip the command. +CFUN? must then read 1. The whole cycle,
 - *   retries included, runs inside one locked operation of at most 27 s. If
@@ -88,13 +80,7 @@ index 689ba42..2c08906 100644
   * - It only runs on a modem that is registered: a disable resets the
   *   registration, so a cycle still queued then does nothing.
   * - Everything stops once the modem is being removed (its cancellable is
-@@ -324,9 +334,13 @@ create_bearer (MMIfaceModem        *self,
- #define RADIO_ON_RETRY_SECS       2
- #define CFUN_TIMEOUT_SECS         5
- 
-+/* SetPowerState(LOW), as a host's radio-off sends after a disable. */
-+#define POWER_DOWN_TIMEOUT_SECS   15
-+
+@@ -327,6 +337,7 @@ create_bearer (MMIfaceModem        *self,
  static void     radio_on          (MMBroadbandModemFm350gl *self);
  static gboolean radio_on_retry_cb (MMBroadbandModemFm350gl *self);
  static gboolean reattach_cb       (MMBroadbandModemFm350gl *self);
@@ -102,7 +88,7 @@ index 689ba42..2c08906 100644
  
  typedef struct {
      guint connected;
-@@ -422,6 +436,7 @@ unlock (MMBroadbandModemFm350gl *self)
+@@ -422,6 +433,7 @@ unlock (MMBroadbandModemFm350gl *self)
  static void
  reattach_finish (MMBroadbandModemFm350gl *self)
  {
@@ -110,7 +96,7 @@ index 689ba42..2c08906 100644
      unlock (self);
      self->reattach_pending = FALSE;
  }
-@@ -447,23 +462,50 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
+@@ -447,23 +459,50 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
                   MMModemPowerState        observed,
                   const gchar             *reason)
  {
@@ -166,7 +152,7 @@ index 689ba42..2c08906 100644
  }
  
  static void
-@@ -489,11 +531,7 @@ cfun_check_ready (MMBaseModem             *modem,
+@@ -489,11 +528,7 @@ cfun_check_ready (MMBaseModem             *modem,
      else {
          g_autofree gchar *reason = g_strdup_printf ("+CFUN? reads %u", state);
  
@@ -179,79 +165,10 @@ index 689ba42..2c08906 100644
      }
  }
  
-@@ -676,6 +714,159 @@ reattach_cb (MMBroadbandModemFm350gl *self)
+@@ -676,6 +711,90 @@ reattach_cb (MMBroadbandModemFm350gl *self)
      return G_SOURCE_REMOVE;
  }
  
-+/*****************************************************************************/
-+/* Power down (Modem interface)
-+ *
-+ * Without it SetPowerState(LOW) is refused whenever the radio is on, so a
-+ * host's radio-off (disable, then low power) left the FM350 transmitting,
-+ * also when a later radio-on try had just turned it on. +CFUN? must read 4
-+ * afterwards. */
-+
-+static gboolean
-+modem_power_down_finish (MMIfaceModem  *self,
-+                         GAsyncResult  *res,
-+                         GError       **error)
-+{
-+    return g_task_propagate_boolean (G_TASK (res), error);
-+}
-+
-+static void
-+power_down_check_ready (MMBaseModem  *self,
-+                        GAsyncResult *res,
-+                        GTask        *task)
-+{
-+    const gchar *response;
-+    GError      *error = NULL;
-+    guint        state = 0;
-+
-+    response = mm_base_modem_at_command_finish (self, res, &error);
-+    if (!response || !mm_3gpp_parse_cfun_query_response (response, &state, &error))
-+        g_task_return_error (task, error);
-+    else if (state != 4)
-+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-+                                 "radio not in low power after +CFUN=4 (+CFUN? reads %u)", state);
-+    else
-+        g_task_return_boolean (task, TRUE);
-+    g_object_unref (task);
-+}
-+
-+static void
-+power_down_ready (MMBaseModem  *self,
-+                  GAsyncResult *res,
-+                  GTask        *task)
-+{
-+    GError *error = NULL;
-+
-+    if (!mm_base_modem_at_command_finish (self, res, &error)) {
-+        g_task_return_error (task, error);
-+        g_object_unref (task);
-+        return;
-+    }
-+    mm_base_modem_at_command (self,
-+                              "+CFUN?",
-+                              CFUN_TIMEOUT_SECS,
-+                              FALSE,
-+                              (GAsyncReadyCallback) power_down_check_ready,
-+                              task);
-+}
-+
-+static void
-+modem_power_down (MMIfaceModem        *self,
-+                  GAsyncReadyCallback  callback,
-+                  gpointer             user_data)
-+{
-+    mm_base_modem_at_command (MM_BASE_MODEM (self),
-+                              "+CFUN=4",
-+                              POWER_DOWN_TIMEOUT_SECS,
-+                              FALSE,
-+                              (GAsyncReadyCallback) power_down_ready,
-+                              g_task_new (self, NULL, callback, user_data));
-+}
-+
 +/*****************************************************************************/
 +/* Later radio-on tries, when the radio stayed off after a cycle */
 +
@@ -339,7 +256,7 @@ index 689ba42..2c08906 100644
  void
  mm_broadband_modem_fm350gl_attach_refused (MMBroadbandModemFm350gl *self,
                                             guint                    cid)
-@@ -735,11 +926,16 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
+@@ -735,11 +854,16 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
              self->reattach_pending = FALSE;
          } else
              self->reattach_cancelled = TRUE;
@@ -357,14 +274,10 @@ index 689ba42..2c08906 100644
      self->reattach_exhausted_logged = FALSE;
  }
  
-@@ -780,6 +976,30 @@ iface_modem_init (MMIfaceModemInterface *iface)
-     iface->set_current_modes_finish = set_current_modes_finish;
-     iface->create_bearer = create_bearer;
+@@ -782,6 +906,28 @@ iface_modem_init (MMIfaceModemInterface *iface)
      iface->create_bearer_finish = create_bearer_finish;
-+    iface->modem_power_down = modem_power_down;
-+    iface->modem_power_down_finish = modem_power_down_finish;
-+}
-+
+ }
+ 
 +/* Every disable, also one queued behind the cycle, ends the later
 + * radio-on tries. It runs with the operation lock held, so no cycle or try
 + * holds it now; a waiting timer is dropped, so it can't hold back a cycle
@@ -385,10 +298,12 @@ index 689ba42..2c08906 100644
 +        mm_obj_msg (fm350, "modem disabled; radio cycle or later radio-on try dropped");
 +    }
 +    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, cancellable, callback, user_data);
- }
- 
++}
++
  static void
-@@ -811,9 +1031,12 @@ static void
+ mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
+ {
+@@ -811,9 +957,12 @@ static void
  mm_broadband_modem_fm350gl_class_init (MMBroadbandModemFm350glClass *klass)
  {
      GObjectClass          *object_class = G_OBJECT_CLASS (klass);

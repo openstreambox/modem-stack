@@ -169,8 +169,8 @@ ModemManager 1.24.2 source, the first three of them BELABOX-derived:
    attach context with `+CME ERROR: 5847`, bounded and under the operation lock, with unit
    tests (openstreambox fork carry, see below).
 6. If the radio stays off after that cycle, up to three later radio-on tries, each under the
-   operation lock, while the modem stays enabled, and a verified `+CFUN=4` power-down for
-   low-power requests, with unit tests (openstreambox fork carry, extends patch 5).
+   operation lock, while the modem stays enabled, with unit tests (openstreambox fork carry,
+   extends patch 5).
 
 All three retain BELABOX author `rationalsa <belaboxproject@gmail.com>` and record
 `Forwarded: no`. The project owner approved this exact carry on 2026-08-22 under the narrow
