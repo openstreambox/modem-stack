@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# build-stack.sh <amd64|arm64> — differential ModemManager-stack rebuild.
+# build-stack.sh <amd64|arm64> — differential rebuild of the pinned upstream sources
+# (the ModemManager stack, network-manager and wpa; the list is ci/stack-sources.sh).
 #
 # TARGET SUITE
 #   The build container is `debian:$TARGET_SUITE`, default `trixie` — the suite the device
@@ -10,10 +11,34 @@
 #
 # BUILD SET
 #   BUILD_SOURCES may be an explicitly set space/comma-separated list of upstream-pins.yaml
-#   pin keys: libqrtr-glib libmbim libqmi modemmanager. An explicitly empty value selects zero
-#   sources. Alternatively, VERDICTS_FILE may point directly at detect-changed-sources.sh's
-#   five-line `<pin-key>=changed|unchanged` + `mode=` output. Supplying neither preserves the
-#   local-development default and builds all four sources. Supplying both fails closed.
+#   pin keys: libqrtr-glib libmbim libqmi modemmanager network-manager wpa. An explicitly empty
+#   value selects zero sources. Alternatively, VERDICTS_FILE may point directly at
+#   detect-changed-sources.sh's `<pin-key>=changed|unchanged` + `mode=` output. Supplying
+#   neither preserves the local-development default and builds every source. Supplying both
+#   fails closed.
+#
+# ARCHITECTURE-INDEPENDENT BINARIES
+#   A source that also builds `Architecture: all` packages (network-manager) is built with
+#   `dpkg-buildpackage -b` on amd64, so its arch:all binaries are produced once, and with `-B`
+#   on every other architecture. The arch:all .debs go to the shared build/all/ directory
+#   (OUT_ALL), the arch-dependent ones to build/<arch>/. An arm64 run never removes or rebuilds
+#   build/all/ content.
+#
+# BUILD PROFILES
+#   stack_build_profiles names a source's DEB_BUILD_PROFILES (wpa: `noudeb pkg.wpa.nogui`, so
+#   no udeb and no Qt GUI is built). The profiles apply to `apt-get build-dep` and to
+#   `dpkg-buildpackage` alike.
+#
+# TEST BUILDS
+#   TEST_BUILD=1 runs each selected source's `<recipe>/test-build.sh <tree>` hook, when it has one,
+#   after the recipe is overlaid (it switches on test-only code, e.g. CONFIG_TESTING_OPTIONS), and
+#   inject-deb-version.sh appends `~osbtest1` to that source's version. Output goes to
+#   build-osbtest/<arch>/ and build-osbtest/all/ instead of build/, so test .debs never meet
+#   release ones; generate-release-manifest.sh and reconcile-release-assets.sh refuse any .deb
+#   carrying the label anyway. Sources without a hook build as usual in the test tree.
+#     TEST_BUILD=1 BUILD_SOURCES="network-manager wpa" build-stack.sh amd64
+#   needs the skipped sources' .debs in build-osbtest/amd64/ (copy them from build/amd64/), or
+#   build everything: TEST_BUILD=1 build-stack.sh amd64.
 #
 # DIFFERENTIAL INVARIANT
 #   Selected sources build in the mandatory bootstrap order. Before the first build, every deb
@@ -44,9 +69,13 @@
 #   real tooling or source-build failure.
 set -euo pipefail
 
-BUILD_ORDER=(libqrtr-glib libmbim libqmi ModemManager)
 EXPECTED_RUNTIME=(libmbim-glib4 libmbim-proxy libmbim-utils libmm-glib0 libqmi-glib5 \
-	libqmi-proxy libqmi-utils libqrtr-glib0 modemmanager)
+	libqmi-proxy libqmi-utils libqrtr-glib0 modemmanager \
+	libnm0 network-manager \
+	eapoltest hostapd wpasupplicant)
+# Architecture: all runtime packages of the upstream sources, built once into build/all/ on amd64.
+# (The companion also lives in build/all/ but is built by build-companion.sh, not here.)
+EXPECTED_RUNTIME_INDEP=(network-manager-config-connectivity-debian network-manager-l10n)
 
 TARGET_SUITE="${TARGET_SUITE:-trixie}"
 BUILD_IMAGE="${BUILD_IMAGE:-debian:$TARGET_SUITE}"
@@ -65,8 +94,14 @@ refuse() {
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PKG_ROOT="$(cd "$HERE/.." && pwd)"
 
+# shellcheck source=./stack-sources.sh
+. "$HERE/stack-sources.sh"
+BUILD_ORDER=()
+for _key in "${STACK_SOURCES[@]}"; do BUILD_ORDER+=("$(stack_recipe_dir "$_key")"); done
+unset _key
+
 # Map a packaging directory name to its upstream-pins.yaml source key. Only ModemManager differs.
-pin_key() { case "$1" in ModemManager) echo modemmanager ;; *) echo "$1" ;; esac; }
+pin_key() { stack_pin_key "$1"; }
 
 is_known_key() {
 	local wanted="$1" dir
@@ -76,8 +111,8 @@ is_known_key() {
 	return 1
 }
 
-expected_source_set() { # <source-key> <expected-packages-file>
-	awk -v want="[$1 all-artifact]" '
+expected_source_set() { # <source-key> <expected-packages-file> [set-name, default all-artifact]
+	awk -v want="[$1 ${3:-all-artifact}]" '
 		/^\[/ { h=$0; sub(/[ \t]*#.*$/, "", h); insec=(h==want)?1:0; next }
 		insec { l=$0; sub(/#.*$/, "", l); gsub(/[ \t]+/, "", l); if (l!="") print l }
 	' "$2" | LC_ALL=C sort -u
@@ -89,7 +124,7 @@ BUILD_SOURCE_KEYS=()
 
 select_key() {
 	local key="$1"
-	is_known_key "$key" || die "unknown build source '$key' (expected pin-key names: libqrtr-glib libmbim libqmi modemmanager)"
+	is_known_key "$key" || die "unknown build source '$key' (expected pin-key names: ${STACK_SOURCES[*]})"
 	[ -z "${SELECTED[$key]:-}" ] || die "build source '$key' was selected more than once"
 	SELECTED["$key"]=1
 }
@@ -209,8 +244,29 @@ assert_merged_runtime_closure() { # <staged-arch-dir>
 	build_log "MERGED RUNTIME CLOSURE OK: ${#EXPECTED_RUNTIME[@]} expected packages across built + carried debs in '$staged_dir'"
 }
 
-clean_run_outputs() { # <out-dir> <expected-packages-file>
-	local out_dir="$1" expected_file="$2" key package source_set
+# The arch:all half of the closure: each expected arch:all runtime package has exactly one deb in
+# build/all/. Asserted on amd64 runs only, which is where those packages are built; an arm64 run
+# neither builds nor removes them.
+assert_merged_indep_closure() { # <staged-all-dir>
+	local all_dir="$1" pkg matches=() fail=0
+	for pkg in "${EXPECTED_RUNTIME_INDEP[@]}"; do
+		shopt -s nullglob
+		matches=("$all_dir/${pkg}_"*_all.deb)
+		shopt -u nullglob
+		if [ "${#matches[@]}" -eq 0 ]; then
+			printf '%s:   MISSING (expected, not staged): %s in %s\n' "$LOG_PREFIX" "$pkg" "$all_dir" >&2
+			fail=1
+		elif [ "${#matches[@]}" -gt 1 ]; then
+			printf '%s:   AMBIGUOUS: %d staged debs for %s in %s\n' "$LOG_PREFIX" "${#matches[@]}" "$pkg" "$all_dir" >&2
+			fail=1
+		fi
+	done
+	[ "$fail" -eq 0 ] || refuse "merged arch:all runtime closure drift in '$all_dir'"
+	build_log "MERGED ARCH:ALL CLOSURE OK: ${#EXPECTED_RUNTIME_INDEP[@]} expected packages in '$all_dir'"
+}
+
+clean_run_outputs() { # <out-dir> <expected-packages-file> <out-all-dir> <arch>
+	local out_dir="$1" expected_file="$2" out_all="$3" arch="$4" key package source_set
 	rm -f "$out_dir"/*.changes "$out_dir"/*.buildinfo 2>/dev/null || true
 	for key in "${BUILD_SOURCE_KEYS[@]}"; do
 		source_set="$(expected_source_set "$key" "$expected_file")"
@@ -219,6 +275,15 @@ clean_run_outputs() { # <out-dir> <expected-packages-file>
 			[ -n "$package" ] || continue
 			rm -f "$out_dir/${package}_"*.deb
 		done <<<"$source_set"
+		# arch:all binaries are rebuilt only by the amd64 run, so only it clears them.
+		if stack_builds_indep "$key" && [ "$arch" = amd64 ]; then
+			source_set="$(expected_source_set "$key" "$expected_file" indep-artifact)"
+			[ -n "$source_set" ] || die "source '$key' builds arch:all binaries but has no [$key indep-artifact] block in '$expected_file'"
+			while IFS= read -r package; do
+				[ -n "$package" ] || continue
+				rm -f "$out_all/${package}_"*_all.deb
+			done <<<"$source_set"
+		fi
 		build_log "cleared stale artifacts for selected source '$key'; carried debs for skipped sources were preserved"
 	done
 }
@@ -238,18 +303,26 @@ if [ "${BUILD_IN_CONTAINER:-0}" != 1 ]; then
 	esac
 
 	PKG_ROOT="$SCRIPT_PKG_ROOT"
-	OUT="${OUT:-$PKG_ROOT/build/$ARCH}"
-	mkdir -p "$OUT"
-	clean_run_outputs "$OUT" "$PKG_ROOT/ci/expected-packages.txt"
+	case "${TEST_BUILD:-0}" in
+	0 | "") BUILD_TREE="$PKG_ROOT/build" ;;
+	1) BUILD_TREE="$PKG_ROOT/build-osbtest" ;;
+	*) die "TEST_BUILD='${TEST_BUILD}' must be 0 or 1" ;;
+	esac
+	OUT="${OUT:-$BUILD_TREE/$ARCH}"
+	OUT_ALL="${OUT_ALL:-$BUILD_TREE/all}"
+	mkdir -p "$OUT" "$OUT_ALL"
+	clean_run_outputs "$OUT" "$PKG_ROOT/ci/expected-packages.txt" "$OUT_ALL" "$ARCH"
 
 	build_log "arch=$ARCH platform=$PLATFORM suite=$TARGET_SUITE image=$BUILD_IMAGE"
 	build_log "packaging root=$PKG_ROOT"
-	build_log "output=$OUT"
+	build_log "output=$OUT (arch:all: $OUT_ALL)"
+	[ "${TEST_BUILD:-0}" != 1 ] || build_log "TEST BUILD: test-build hooks run and versions carry '~${STACK_TEST_LABEL}1'"
 	build_log "selected sources (${#BUILD_SOURCE_KEYS[@]}): ${CANONICAL_BUILD_SOURCES:-none}"
 
 	if [ "${#BUILD_SOURCE_KEYS[@]}" -eq 0 ]; then
 		build_log "zero-build path: no source selected; no container will be started"
 		assert_merged_runtime_closure "$OUT"
+		if [ "$ARCH" = amd64 ]; then assert_merged_indep_closure "$OUT_ALL"; fi
 		build_log "PASS [$ARCH]: zero sources built; carried-only merged runtime closure is complete"
 		exit 0
 	fi
@@ -270,6 +343,7 @@ if [ "${BUILD_IN_CONTAINER:-0}" != 1 ]; then
 		-e BUILD_SOURCES="$CANONICAL_BUILD_SOURCES"
 		-e RELEASE_VERSION="${RELEASE_VERSION:-}"
 		-e EXACT_SUFFIX="${EXACT_SUFFIX:-}"
+		-e TEST_BUILD="${TEST_BUILD:-0}"
 		-e TARGET_SUITE="$TARGET_SUITE"
 	)
 	if [ -n "${PREV_MANIFEST_FILE:-}" ]; then
@@ -281,6 +355,7 @@ if [ "${BUILD_IN_CONTAINER:-0}" != 1 ]; then
 	docker_args+=(
 		-v "$PKG_ROOT":/pkg:ro
 		-v "$OUT":/out
+		-v "$OUT_ALL":/out-all
 		"$BUILD_IMAGE"
 		bash /pkg/ci/build-stack.sh "$ARCH"
 	)
@@ -295,9 +370,11 @@ fi
 # ==========================================================================================
 PKG_MOUNT="${BUILD_STACK_PKG_ROOT:-/pkg}"
 OUT_DIR="${BUILD_STACK_OUT_DIR:-/out}"
+OUT_ALL_DIR="${BUILD_STACK_OUT_ALL_DIR:-/out-all}"
 STUB_BUILD_DIR="${BUILD_STACK_STUB_DIR:-}"
 [ -d "$PKG_MOUNT" ] || die "container packaging root '$PKG_MOUNT' is not a directory"
 [ -d "$OUT_DIR" ] || die "container output '$OUT_DIR' is not a directory"
+[ -d "$OUT_ALL_DIR" ] || die "container arch:all output '$OUT_ALL_DIR' is not a directory"
 if [ -n "$STUB_BUILD_DIR" ] && [ ! -d "$STUB_BUILD_DIR" ]; then
 	die "BUILD_STACK_STUB_DIR='$STUB_BUILD_DIR' is set but not a directory"
 fi
@@ -314,6 +391,7 @@ step() { echo; echo "==== $* ===="; }
 if [ "${#BUILD_SOURCE_KEYS[@]}" -eq 0 ]; then
 	build_log "zero-build container role: no source selected; skipping all tooling and build setup"
 	assert_merged_runtime_closure "$OUT_DIR"
+	if [ "$ARCH" = amd64 ]; then assert_merged_indep_closure "$OUT_ALL_DIR"; fi
 	exit 0
 fi
 
@@ -404,6 +482,20 @@ seed_carried_source() { # <source-key>
 		cp "${matches[0]}" "$REPO/"
 		count=$((count + 1))
 	done <<<"$source_set"
+	if stack_builds_indep "$source_name"; then
+		source_set="$(expected_source_set "$source_name" "$PKGW/ci/expected-packages.txt" indep-artifact)"
+		[ -n "$source_set" ] || die "source '$source_name' has no [$source_name indep-artifact] block in '$PKGW/ci/expected-packages.txt'"
+		while IFS= read -r package; do
+			[ -n "$package" ] || continue
+			shopt -s nullglob
+			matches=("$OUT_ALL_DIR/${package}_"*_all.deb)
+			shopt -u nullglob
+			[ "${#matches[@]}" -eq 1 ] ||
+				refuse "skipped source '$source_name' carried arch:all package '$package' has ${#matches[@]} staged debs in '$OUT_ALL_DIR' (exactly one required)"
+			cp "${matches[0]}" "$REPO/"
+			count=$((count + 1))
+		done <<<"$source_set"
+	fi
 	log "seed $source_name: copied $count carried deb(s) into the local apt repo"
 }
 
@@ -458,7 +550,13 @@ build_one() {
 		shopt -u nullglob
 		[ "${#fixture_debs[@]}" -gt 0 ] || die "stub build for source '$key' contains no .deb"
 		[ "${#fixture_changes[@]}" -gt 0 ] || die "stub build for source '$key' contains no .changes"
-		for file in "${fixture_debs[@]}"; do cp "$file" "$OUT_DIR/"; cp "$file" "$REPO/"; done
+		for file in "${fixture_debs[@]}"; do
+			case "$file" in
+			*_all.deb) cp "$file" "$OUT_ALL_DIR/" ;;
+			*) cp "$file" "$OUT_DIR/" ;;
+			esac
+			cp "$file" "$REPO/"
+		done
 		for file in "${fixture_changes[@]}"; do cp "$file" "$OUT_DIR/"; done
 		for file in "${fixture_buildinfo[@]}"; do cp "$file" "$OUT_DIR/"; done
 		refresh_repo
@@ -466,10 +564,11 @@ build_one() {
 		return 0
 	fi
 
-	local src ver upstream
+	local src ver upstream noepoch
 	src="$(dpkg-parsechangelog -l "$PKGW/$dir/debian/changelog" -S Source)"
 	ver="$(dpkg-parsechangelog -l "$PKGW/$dir/debian/changelog" -S Version)"
-	upstream="${ver%%-*}"
+	noepoch="${ver#*:}"          # 2:2.10-24+ceralive.1 -> 2.10-24+ceralive.1
+	upstream="${noepoch%-*}"     # drop the Debian revision -> 2.10
 	log "source=$src version=$ver upstream=$upstream"
 
 	local url name sha
@@ -495,8 +594,20 @@ build_one() {
 	cp -a "$PKGW/$dir/debian" "$tree/debian"
 	cp "$WORK/$name" "$bdir/${src}_${upstream}.orig.${name#*.orig.}"
 
+	if [ "${TEST_BUILD:-0}" = 1 ] && [ -r "$PKGW/$dir/test-build.sh" ]; then
+		log "TEST BUILD: running $dir/test-build.sh on the unpacked tree"
+		bash "$PKGW/$dir/test-build.sh" "$tree"
+	fi
+
+	local profiles profile_args=()
+	profiles="$(stack_build_profiles "$key")"
+	if [ -n "$profiles" ]; then
+		profile_args=(-P"${profiles// /,}")
+		log "build profiles: $profiles"
+	fi
+
 	log "apt-get build-dep (Pin-Priority 1001 local repo supplies built + carried stack deps)"
-	apt-get build-dep -y --no-install-recommends "$tree" >/dev/null
+	apt-get build-dep -y --no-install-recommends "${profile_args[@]}" "$tree" >/dev/null
 
 	local gir_names
 	gir_names="$(find "$REPO" -maxdepth 1 -name 'gir1.2-*.deb' -printf '%f\n' 2>/dev/null \
@@ -507,13 +618,24 @@ build_one() {
 		apt-get install -y --no-install-recommends $gir_names >/dev/null
 	fi
 
-	log "dpkg-buildpackage -B (DEB_BUILD_OPTIONS='$DEB_BUILD_OPTIONS')"
-	(cd "$tree" && dpkg-buildpackage -B -us -uc)
+	# arch:all binaries are built once, on amd64: `-b` there (arch + indep in one build), `-B`
+	# everywhere else.
+	local scope=-B
+	if stack_builds_indep "$key" && [ "$ARCH" = amd64 ]; then scope=-b; fi
+	local dbo="" word drop
+	for word in $DEB_BUILD_OPTIONS; do
+		for drop in $(stack_build_options_drop "$key"); do [ "$word" != "$drop" ] || continue 2; done
+		dbo="${dbo:+$dbo }$word"
+	done
+	log "dpkg-buildpackage $scope ${profile_args[*]} (DEB_BUILD_OPTIONS='$dbo')"
+	(cd "$tree" && DEB_BUILD_OPTIONS="$dbo" dpkg-buildpackage "$scope" "${profile_args[@]}" -us -uc)
 
 	find "$bdir" -maxdepth 1 -name '*.changes' -exec cp -t "$OUT_DIR" {} + 2>/dev/null || true
 	find "$bdir" -maxdepth 1 -name '*.buildinfo' -exec cp -t "$OUT_DIR" {} + 2>/dev/null || true
-	find "$bdir" -maxdepth 1 -name '*.deb' -exec cp -t "$OUT_DIR" {} + 2>/dev/null || true
+	find "$bdir" -maxdepth 1 -name '*_all.deb' -exec cp -t "$OUT_ALL_DIR" {} + 2>/dev/null || true
+	find "$bdir" -maxdepth 1 -name '*.deb' ! -name '*_all.deb' -exec cp -t "$OUT_DIR" {} + 2>/dev/null || true
 	find "$bdir" -maxdepth 1 -name '*.deb' -exec mv -t "$REPO" {} + 2>/dev/null || true
+	rm -rf "$tree"
 
 	refresh_repo
 	local repo_debs=()
@@ -530,6 +652,7 @@ bash "$PKGW/ci/check-package-sets.sh" "$OUT_DIR" "$PKGW/ci/expected-packages.txt
 
 step "merged runtime closure verification (freshly built + carried debs)"
 assert_merged_runtime_closure "$OUT_DIR"
+if [ "$ARCH" = amd64 ]; then assert_merged_indep_closure "$OUT_ALL_DIR"; fi
 
 echo
 echo "PASS [$ARCH]: ${#BUILD_SOURCE_KEYS[@]} selected source(s) built in bootstrap order; skipped-source debs seeded before BUILD; merged runtime closure complete."

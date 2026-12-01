@@ -1,7 +1,8 @@
 # expected-packages.txt — the frozen two-set package model for the ModemManager stack.
 #
 # WHAT THIS IS
-#   The exact binary packages each source produces, frozen from the NEW pinned salsa
+#   The exact binary packages each source produces. The ModemManager stack below is frozen from
+#   the NEW pinned salsa
 #   debian/control files (upstream-pins.yaml: MM 1.24.2-2, libmbim 1.34.0-1, libqmi
 #   1.38.0-1, libqrtr-glib 1.4.0-1), for the target-suite rebuild. Two sets per source:
 #
@@ -98,17 +99,66 @@ libqrtr-glib-dev
 gir1.2-qrtr-1.0
 libqrtr-glib0-dbgsym
 
+# ── WI-FI STACK (network-manager 1.52.1-1, wpa 2:2.10-24) ─────────────────────────────────────
+# Frozen from the pinned salsa debian/control files and checked against the real .changes of the
+# first trixie rebuild (amd64). Same two-set model as above, plus one more set for a source that
+# also builds `Architecture: all` packages:
+#
+#   [indep-artifact] — the source's Architecture: all binaries. Built once (amd64, `-b`) into
+#                      build/all/; check-package-sets.sh requires them in a .changes that lists
+#                      `Architecture: all` and nowhere else, and the manifest generator checks
+#                      them in build/all/ only.
+#
+# wpa is built with the profiles `noudeb pkg.wpa.nogui` (ci/stack-sources.sh), so neither
+# wpasupplicant-udeb nor wpagui is built or listed. The image installs network-manager, libnm0
+# and wpasupplicant; the other binaries are built for package-set equality and never installed.
+
+[network-manager declared]
+network-manager
+libnm0
+libnm-dev
+gir1.2-nm-1.0
+
+[network-manager all-artifact]
+network-manager
+libnm0
+libnm-dev
+gir1.2-nm-1.0
+network-manager-dbgsym
+libnm0-dbgsym
+
+[network-manager indep-artifact]   # Architecture: all, built once on amd64 into build/all/
+network-manager-dev
+network-manager-l10n
+network-manager-config-connectivity-debian
+
+[wpa declared]
+hostapd
+wpasupplicant
+eapoltest
+libwpa-client-dev
+
+[wpa all-artifact]
+hostapd
+wpasupplicant
+eapoltest
+libwpa-client-dev
+hostapd-dbgsym
+wpasupplicant-dbgsym
+eapoltest-dbgsym
+
 # ── FIRST-PARTY COMPANION (Architecture: all) ────────────────────────────────
 # `ceralive-modem-support` is NOT an upstream rebuild. It is the first-party companion that
-# owns CeraLive's generic modem system assets so the four zero-patch sources above never have
+# owns CeraLive's generic modem system assets so the upstream sources above never have
 # to absorb one. It is built ONCE (packaging/ci/build-companion.sh -> packaging/build/all/)
 # and is a single immutable release asset with TWO index memberships — see closure_version 2
 # in generate-release-manifest.sh.
 #
 # `[arch-all sources]` names every source whose artifacts are Architecture: all. The manifest
 # generator uses it to scope its per-source EQUALITY check to the right build directory: an
-# arch-all source is asserted only against build/all, and the four arch-dependent sources only
-# against build/<arch>. Without that scoping, build/all would be required to contain
+# arch-all source is asserted only against build/all, and the arch-dependent sources only
+# against build/<arch> (network-manager's `[network-manager indep-artifact]` set against
+# build/all). Without that scoping, build/all would be required to contain
 # modemmanager and every per-arch dir would be required to contain the companion.
 
 [arch-all sources]

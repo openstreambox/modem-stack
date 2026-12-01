@@ -17,7 +17,8 @@ BUILD_SCRIPT="$HERE/build-stack.sh"
 INJECT_SCRIPT="$HERE/inject-deb-version.sh"
 EXPECTED="$HERE/expected-packages.txt"
 
-for required in "$BUILD_SCRIPT" "$INJECT_SCRIPT" "$EXPECTED" "$HERE/check-package-sets.sh" "$HERE/tag-guard.sh"; do
+for required in "$BUILD_SCRIPT" "$INJECT_SCRIPT" "$EXPECTED" "$HERE/check-package-sets.sh" "$HERE/tag-guard.sh" \
+	"$HERE/stack-sources.sh"; do
 	[ -r "$required" ] || { echo "missing: $required" >&2; exit 1; }
 done
 
@@ -26,7 +27,7 @@ ok()  { printf '  ok   %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf '  FAIL %s\n' "$1"; fail=$((fail + 1)); }
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ceralive-build-differential.XXXXXX")"
-trap 'rm -rf "$ROOT"' EXIT
+trap '[ -n "${KEEP:-}" ] || rm -rf "$ROOT"' EXIT
 
 FIXTURE_PKG="$ROOT/pkg"
 STUB_BIN="$ROOT/bin"
@@ -43,6 +44,9 @@ cp "$INJECT_SCRIPT" "$FIXTURE_PKG/ci/inject-deb-version.sh"
 cp "$HERE/tag-guard.sh" "$FIXTURE_PKG/ci/tag-guard.sh"
 cp "$HERE/check-package-sets.sh" "$FIXTURE_PKG/ci/check-package-sets.sh"
 cp "$EXPECTED" "$FIXTURE_PKG/ci/expected-packages.txt"
+cp "$HERE/stack-sources.sh" "$FIXTURE_PKG/ci/stack-sources.sh"
+# shellcheck source=./stack-sources.sh
+. "$HERE/stack-sources.sh"
 
 base_version() {
 	case "$1" in
@@ -50,13 +54,15 @@ base_version() {
 	libmbim) printf '1.34.0-1\n' ;;
 	libqmi) printf '1.38.0-1\n' ;;
 	modemmanager) printf '1.24.2-2\n' ;;
+	network-manager) printf '1.52.1-1\n' ;;
+	wpa) printf '2:2.10-24\n' ;;
 	*) echo "fixture: unknown source '$1'" >&2; return 1 ;;
 	esac
 }
 
-recipe_dir() { case "$1" in modemmanager) echo ModemManager ;; *) echo "$1" ;; esac; }
+recipe_dir() { stack_recipe_dir "$1"; }
 
-for source_name in libqrtr-glib libmbim libqmi modemmanager; do
+for source_name in "${STACK_SOURCES[@]}"; do
 	dir="$(recipe_dir "$source_name")"
 	mkdir -p "$FIXTURE_PKG/$dir/debian"
 	printf '%s (%s) unstable; urgency=medium\n\n  * fixture\n\n -- CeraLive CI <ci@ceralive.tv>  Fri, 21 Aug 2026 00:00:00 +0000\n' \
@@ -98,38 +104,50 @@ STUB
 chmod +x "$STUB_BIN/dpkg-parsechangelog" "$STUB_BIN/dch" "$STUB_BIN/docker"
 
 # ---- expected-set fixture helpers --------------------------------------------------------------
-expected_set() { # <source>
-	awk -v want="[$1 all-artifact]" '
+expected_set() { # <source> [all-artifact|indep-artifact]
+	awk -v want="[$1 ${2:-all-artifact}]" '
 		/^\[/ { h=$0; sub(/[ \t]*#.*$/, "", h); insec=(h==want)?1:0; next }
 		insec { l=$0; sub(/#.*$/, "", l); gsub(/[ \t]+/, "", l); if (l!="") print l }
 	' "$EXPECTED" | LC_ALL=C sort -u
 }
 
-write_source_debs() { # <source> <dest> <suffix>
-	local source_name="$1" dest="$2" suffix="$3" package version
-	version="$(base_version "$source_name")${suffix}"
+# <counter> is N of the source's own suffix (`~ceralive.N` or `+ceralive.N`, per stack-sources.sh).
+# File names drop the epoch as dpkg does. Arch:all binaries go to <dest-all> when it is given.
+write_source_debs() { # <source> <dest> <counter> [<dest-all>]
+	local source_name="$1" dest="$2" counter="$3" dest_all="${4:-}" package version
+	version="$(base_version "$source_name")$(stack_suffix_sep "$source_name")ceralive.${counter}"
+	version="$(stack_version_no_epoch "$version")"
 	mkdir -p "$dest"
 	while IFS= read -r package; do
 		[ -n "$package" ] || continue
 		printf 'fixture deb: %s %s\n' "$package" "$version" >"$dest/${package}_${version}_amd64.deb"
 	done < <(expected_set "$source_name")
+	if [ -n "$dest_all" ] && stack_builds_indep "$source_name"; then
+		mkdir -p "$dest_all"
+		while IFS= read -r package; do
+			[ -n "$package" ] || continue
+			printf 'fixture deb: %s %s\n' "$package" "$version" >"$dest_all/${package}_${version}_all.deb"
+		done < <(expected_set "$source_name" indep-artifact)
+	fi
 }
 
 write_changes() { # <source> <dest>
 	local source_name="$1" dest="$2" binaries
-	binaries="$(expected_set "$source_name" | tr '\n' ' ')"
+	local archs=amd64
+	binaries="$( { expected_set "$source_name"; expected_set "$source_name" indep-artifact; } | tr '\n' ' ')"
+	if stack_builds_indep "$source_name"; then archs="amd64 all"; fi
 	cat >"$dest/${source_name}_amd64.changes" <<EOF
 Format: 1.8
 Source: $source_name
 Binary: $binaries
-Architecture: amd64
+Architecture: $archs
 EOF
 }
 
-write_full_staged_set() { # <dest> <suffix>
-	local dest="$1" suffix="$2" source_name
-	for source_name in libqrtr-glib libmbim libqmi modemmanager; do
-		write_source_debs "$source_name" "$dest" "$suffix"
+write_full_staged_set() { # <dest> <counter> <dest-all>
+	local dest="$1" counter="$2" dest_all="$3" source_name
+	for source_name in "${STACK_SOURCES[@]}"; do
+		write_source_debs "$source_name" "$dest" "$counter" "$dest_all"
 	done
 }
 
@@ -235,15 +253,51 @@ assert_nz "$rc" "present v2 manifest with zero source rows exits non-zero"
 assert_err "libqmi" "zero-row failure NAMES the rebuilt source"
 assert_err "ZERO rows" "zero-row failure states the producer/consumer disagreement"
 
+# ---- above-stock sources: `+ceralive.N`, epochs, arch:all rows ---------------------------------
+echo
+echo "== above-stock counters: '+' separator, epoch-bearing versions, arch:all rows participate =="
+M_ABOVE="$ROOT/manifest-above-stock.txt"
+cat >"$M_ABOVE" <<'EOF'
+# CeraLive modem-stack release manifest (above-stock counter fixture)
+tag: v1.1.0
+version: 1.1.0
+closure_version: 3
+amd64 network-manager network-manager 1.52.1-1+ceralive.2 runtime network-manager_1.52.1-1+ceralive.2_amd64.deb 0000
+arm64 libnm0 network-manager 1.52.1-1+ceralive.2 runtime libnm0_1.52.1-1+ceralive.2_arm64.deb 0000
+all network-manager-l10n network-manager 1.52.1-1+ceralive.2 runtime network-manager-l10n_1.52.1-1+ceralive.2_all.deb 0000
+amd64 wpasupplicant wpa 2:2.10-24+ceralive.4 runtime wpasupplicant_2.10-24+ceralive.4_amd64.deb 0000
+arm64 hostapd wpa 2:2.10-24+ceralive.4 runtime hostapd_2.10-24+ceralive.4_arm64.deb 0000
+EOF
+M_ABOVE_MIXSEP="$ROOT/manifest-above-mixsep.txt"
+sed 's/^all network-manager-l10n network-manager 1.52.1-1+ceralive.2/all network-manager-l10n network-manager 1.52.1-1~ceralive.2/' \
+	"$M_ABOVE" >"$M_ABOVE_MIXSEP"
+
+run_inject_src() { # <source> <manifest>
+	: >"$DCH_LOG"
+	PREV_MANIFEST_FILE="$2" PATH="$STUB_BIN:$PATH" DCH_LOG="$DCH_LOG" \
+		bash "$FIXTURE_PKG/ci/inject-deb-version.sh" --source "$1" v1.2.0 >"$OUT" 2>"$ERR"
+}
+
+run_inject_src network-manager "$M_ABOVE"; rc=$?
+assert_rc "$rc" 0 "network-manager prior counter .2 (arch + all rows) exits 0"
+assert_injected_suffix '--newversion 1.52.1-1+ceralive.3' "network-manager injects 1.52.1-1+ceralive.3"
+run_inject_src wpa "$M_ABOVE"; rc=$?
+assert_rc "$rc" 0 "wpa prior counter .4 with an epoch exits 0"
+assert_injected_suffix '--newversion 2:2.10-24+ceralive.5' "wpa keeps its epoch and injects +ceralive.5"
+run_inject_src network-manager "$M_ABOVE_MIXSEP"; rc=$?
+assert_nz "$rc" "a '~ceralive' row for an above-stock source fails closed"
+assert_err "network-manager" "separator failure NAMES the source"
+
 # ---- one-source build: carried inputs seed before bootstrap dispatch ----------------------------
 echo
 echo "== one selected source: seed carried local repo before BUILD, then assert merged set =="
 ONE_OUT="$ROOT/build-one/amd64"
-for source_name in libqrtr-glib libmbim modemmanager; do
-	write_source_debs "$source_name" "$ONE_OUT" '~ceralive.2'
+ONE_ALL="$ROOT/build-one/all"
+for source_name in libqrtr-glib libmbim modemmanager network-manager wpa; do
+	write_source_debs "$source_name" "$ONE_OUT" 2 "$ONE_ALL"
 done
 mkdir -p "$STUB_BUILDS/libqmi"
-write_source_debs libqmi "$STUB_BUILDS/libqmi" '~ceralive.3'
+write_source_debs libqmi "$STUB_BUILDS/libqmi" 3
 write_changes libqmi "$STUB_BUILDS/libqmi"
 VERDICTS="$ROOT/verdicts-one.txt"
 cat >"$VERDICTS" <<'EOF'
@@ -251,13 +305,15 @@ libqrtr-glib=unchanged
 libmbim=unchanged
 libqmi=changed
 modemmanager=unchanged
+network-manager=unchanged
+wpa=unchanged
 mode=differential
 EOF
 
 : >"$DCH_LOG"
 BUILD_IN_CONTAINER=1 ARCH=amd64 VERDICTS_FILE="$VERDICTS" RELEASE_VERSION=v1.2.0 \
 	PREV_MANIFEST_FILE="$M_UNIFORM" BUILD_STACK_PKG_ROOT="$FIXTURE_PKG" \
-	BUILD_STACK_OUT_DIR="$ONE_OUT" BUILD_STACK_STUB_DIR="$STUB_BUILDS" \
+	BUILD_STACK_OUT_DIR="$ONE_OUT" BUILD_STACK_OUT_ALL_DIR="$ONE_ALL" BUILD_STACK_STUB_DIR="$STUB_BUILDS" \
 	PATH="$STUB_BIN:$PATH" DCH_LOG="$DCH_LOG" \
 	bash "$BUILD_SCRIPT" amd64 >"$TRACE" 2>&1
 rc=$?
@@ -292,10 +348,11 @@ fi
 echo
 echo "== zero selected sources: no docker, carried-only merged closure still enforced =="
 ZERO_OUT="$ROOT/build-zero/amd64"
-write_full_staged_set "$ZERO_OUT" '~ceralive.2'
+ZERO_ALL="$ROOT/build-zero/all"
+write_full_staged_set "$ZERO_OUT" 2 "$ZERO_ALL"
 before_count="$(find "$ZERO_OUT" -maxdepth 1 -type f -name '*.deb' | wc -l)"
 : >"$DOCKER_LOG"
-OUT="$ZERO_OUT" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+OUT="$ZERO_OUT" OUT_ALL="$ZERO_ALL" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
 	bash "$BUILD_SCRIPT" amd64 >"$OUT" 2>"$ERR"
 rc=$?
 assert_rc "$rc" 0 "complete carried-only set exits 0"
@@ -307,7 +364,7 @@ assert_log "MERGED RUNTIME CLOSURE OK" "$ERR" "carried-only set still runs the m
 victim="$(find "$ZERO_OUT" -maxdepth 1 -type f -name 'libqmi-glib5_*.deb' -print -quit)"
 rm -f "$victim"
 : >"$DOCKER_LOG"
-OUT="$ZERO_OUT" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+OUT="$ZERO_OUT" OUT_ALL="$ZERO_ALL" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
 	bash "$BUILD_SCRIPT" amd64 >"$OUT" 2>"$ERR"
 rc=$?
 assert_nz "$rc" "carried-only set with one deleted runtime deb fails closed"
@@ -315,6 +372,79 @@ assert_err "libqmi-glib5" "merged-set failure NAMES the missing carried package"
 assert_err "MISSING (expected, not staged)" "failure comes from the merged runtime-set assertion"
 if [ ! -s "$DOCKER_LOG" ]; then ok "failing zero-build assertion also never invokes docker"; else bad "failing zero-build path invoked docker"; fi
 
+
+echo
+echo "== arch:all half: an amd64 build of network-manager stages its arch:all debs in build/all =="
+NM_OUT="$ROOT/build-nm/amd64"
+NM_ALL="$ROOT/build-nm/all"
+for source_name in libqrtr-glib libmbim libqmi modemmanager wpa; do
+	write_source_debs "$source_name" "$NM_OUT" 2
+done
+mkdir -p "$NM_ALL" "$STUB_BUILDS/network-manager"
+write_source_debs network-manager "$STUB_BUILDS/network-manager" 3 "$STUB_BUILDS/network-manager"
+write_changes network-manager "$STUB_BUILDS/network-manager"
+printf 'stale\n' >"$NM_ALL/network-manager-l10n_1.52.1-1+ceralive.2_all.deb"
+VERDICTS_NM="$ROOT/verdicts-nm.txt"
+cat >"$VERDICTS_NM" <<'EOF'
+libqrtr-glib=unchanged
+libmbim=unchanged
+libqmi=unchanged
+modemmanager=unchanged
+network-manager=changed
+wpa=unchanged
+mode=differential
+EOF
+: >"$DCH_LOG"
+BUILD_IN_CONTAINER=1 ARCH=amd64 VERDICTS_FILE="$VERDICTS_NM" RELEASE_VERSION=v1.2.0 \
+	PREV_MANIFEST_FILE="$M_ABOVE" BUILD_STACK_PKG_ROOT="$FIXTURE_PKG" \
+	BUILD_STACK_OUT_DIR="$NM_OUT" BUILD_STACK_OUT_ALL_DIR="$NM_ALL" BUILD_STACK_STUB_DIR="$STUB_BUILDS" \
+	PATH="$STUB_BIN:$PATH" DCH_LOG="$DCH_LOG" \
+	bash "$BUILD_SCRIPT" amd64 >"$TRACE" 2>&1
+rc=$?
+# The stale .2 deb in build/all is not cleared by the in-container role (the host role clears it
+# before launching the container), so the arch:all assertion must see two debs and fail closed.
+assert_nz "$rc" "a stale arch:all deb beside the rebuilt one fails closed"
+assert_log "AMBIGUOUS" "$TRACE" "arch:all failure reports the ambiguous package"
+rm -f "$NM_ALL/network-manager-l10n_1.52.1-1+ceralive.2_all.deb"
+: >"$DCH_LOG"
+BUILD_IN_CONTAINER=1 ARCH=amd64 VERDICTS_FILE="$VERDICTS_NM" RELEASE_VERSION=v1.2.0 \
+	PREV_MANIFEST_FILE="$M_ABOVE" BUILD_STACK_PKG_ROOT="$FIXTURE_PKG" \
+	BUILD_STACK_OUT_DIR="$NM_OUT" BUILD_STACK_OUT_ALL_DIR="$NM_ALL" BUILD_STACK_STUB_DIR="$STUB_BUILDS" \
+	PATH="$STUB_BIN:$PATH" DCH_LOG="$DCH_LOG" \
+	bash "$BUILD_SCRIPT" amd64 >"$TRACE" 2>&1
+rc=$?
+assert_rc "$rc" 0 "network-manager stub build exits 0"
+if compgen -G "$NM_ALL/network-manager-l10n_1.52.1-1+ceralive.3_all.deb" >/dev/null && \
+	! compgen -G "$NM_OUT/*_all.deb" >/dev/null; then
+	ok "arch:all debs land in build/all, never in build/<arch>"
+else
+	bad "arch:all debs are not staged in build/all only"
+fi
+assert_log "MERGED ARCH:ALL CLOSURE OK" "$TRACE" "the amd64 run asserts the arch:all closure"
+if grep -qF '/network-manager|--force-bad-version --newversion 1.52.1-1+ceralive.3' "$DCH_LOG"; then
+	ok "network-manager is injected at its next above-stock counter"
+else
+	bad "network-manager injection transcript is wrong: $(tr '\n' ' ' <"$DCH_LOG")"
+fi
+
+echo
+echo "== zero selected sources: a missing arch:all deb fails the amd64 closure =="
+write_full_staged_set "$ZERO_OUT" 2 "$ZERO_ALL"
+rm -f "$ZERO_ALL"/network-manager-l10n_*_all.deb
+OUT="$ZERO_OUT" OUT_ALL="$ZERO_ALL" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+	bash "$BUILD_SCRIPT" amd64 >"$OUT" 2>"$ERR"
+rc=$?
+assert_nz "$rc" "carried-only set without network-manager-l10n fails closed"
+assert_err "network-manager-l10n" "arch:all failure NAMES the missing package"
+OUT="$ZERO_OUT" OUT_ALL="$ZERO_ALL" BUILD_SOURCES="" PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+	bash "$BUILD_SCRIPT" arm64 >"$OUT" 2>"$ERR"
+rc=$?
+# arm64 staging carries amd64-named fixture debs here; only the arch:all skip is under test.
+if ! grep -qF "network-manager-l10n" "$ERR"; then
+	ok "an arm64 run does not assert the arch:all closure"
+else
+	bad "an arm64 run asserted the arch:all closure"
+fi
 echo
 echo "passed: $pass   failed: $fail"
 if [ "$fail" -eq 0 ]; then

@@ -8,6 +8,9 @@
 #                                         1.24.2-2) taken from that source's debian/changelog TOP
 #                                         entry, cross-checked to equal the pin's salsa_tag suffix
 #                                         (`debian/1.24.2-2` -> `1.24.2-2`). Mismatch FAILS CLOSED.
+#                                         Debian tags spell an epoch `:` as `%` (DEP-14), so
+#                                         `debian/2%2.10-24` -> `2:2.10-24`; the printed base
+#                                         keeps the epoch.
 #   read-pin.sh --list-sources            Print the pinned source NAMES, one per line, in manifest
 #                                         order. Exposes the reader's own `yaml_sources` so a
 #                                         caller that must iterate every source (e.g.
@@ -103,11 +106,14 @@ if [ "$FIELD" = "--base-version" ]; then
 	changelog="$PKG_ROOT/$rdir/debian/changelog"
 	[ -r "$changelog" ] || { echo "read-pin: cannot read changelog '$changelog'" >&2; exit 2; }
 	cl_ver="$(awk 'NR==1 { if (match($0, /\(([^)]+)\)/)) print substr($0, RSTART+1, RLENGTH-2); exit }' "$changelog")"
-	cl_base="${cl_ver%%~ceralive*}"   # strip any injected ~ceralive suffix -> pure <upstream>-<rev>
+	cl_base="${cl_ver%%~ceralive*}"   # strip any injected ceralive suffix -> pure <upstream>-<rev>
+	cl_base="${cl_base%%+ceralive*}"  # (`~ceralive.N` below-upstream, `+ceralive.N` above-stock)
 	[ -n "$cl_base" ] || { echo "read-pin: could not parse a version from the top of $changelog" >&2; exit 1; }
-	# (2) Cross-check vs the pin's salsa_tag suffix:  debian/1.24.2-2 -> 1.24.2-2.
+	# (2) Cross-check vs the pin's salsa_tag suffix:  debian/1.24.2-2 -> 1.24.2-2, and the DEP-14
+	#     epoch spelling debian/2%2.10-24 -> 2:2.10-24.
 	salsa_tag="$(yaml_scalar "$SRC" salsa_tag)"
 	salsa_base="${salsa_tag#debian/}"
+	salsa_base="${salsa_base//%/:}"
 	[ -n "$salsa_base" ] || { echo "read-pin: [$SRC] has no salsa_tag in $MANIFEST" >&2; exit 1; }
 	if [ "$cl_base" != "$salsa_base" ]; then
 		echo "read-pin: [$SRC] base-version mismatch — changelog top '$cl_base' != salsa_tag suffix '$salsa_base'" >&2

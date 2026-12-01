@@ -7,6 +7,7 @@ dist/
 
 # Packaging build artifacts (.deb output from packaging/ci/build-stack.sh)
 packaging/build/
+packaging/build-osbtest/
 
 # Local QA evidence (agent-generated, never committed)
 test-results/

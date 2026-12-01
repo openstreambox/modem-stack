@@ -4,14 +4,28 @@
 #
 # Phase-B apt publication AND the create-release asset reconciler both consume this file as the
 # single source of truth for "which debs are release <tag>", so it is MANIFEST-COMPLETE: it
-# lists a checksum row for EVERY built deb (both arches) — the 9-package runtime closure is a
-# MARKED subset (role=runtime) and the -dev/gir/-dbgsym debs are role=aux. It is deliberately
-# dpkg-free: it parses each `<package>_<version>_<arch>.deb` filename and sha256sums the file,
-# so it runs identically on a CI runner, a bench box, or this dev host.
+# lists a checksum row for EVERY built deb (both arches) — the runtime closure is a MARKED
+# subset (role=runtime) and the -dev/gir/-dbgsym debs are role=aux.
+# It reads each deb's Package, Version and Architecture with `dpkg-deb -f` (a file name drops
+# the epoch: wpa's `2:2.10-24+ceralive.1` is built as `wpasupplicant_2.10-24+ceralive.1_amd64.deb`),
+# checks them against the `<package>_<version>_<arch>.deb` file name, and sha256sums the file.
 #
-# CLOSURE VERSION 2 — the versioned contract apt-worker's publisher validates against.
+# CLOSURE VERSION 3 — network-manager and wpa join the upstream sources.
+#   The arch-dependent runtime closure grows from 9 to 14 packages (+ libnm0, network-manager,
+#   wpasupplicant, hostapd, eapoltest), and the arch:all closure from 1 to 3 (+ network-manager's
+#   network-manager-config-connectivity-debian and network-manager-l10n). Every binary of both
+#   sources has a row; network-manager's arch:all binaries are rows with build_arch `all`, exactly
+#   like the companion, and enter every index arch. A consumer that validates closure sizes must
+#   accept version 3 before a version-3 manifest is published.
+#
+# TEST BUILDS ARE REFUSED
+#   A deb whose version carries `~osbtest` (TEST_BUILD=1 build-stack.sh) has test-only code compiled
+#   in. The generator fails closed on one, so it can never enter a release manifest.
+#
+# CLOSURE VERSION 2 — the previous contract apt-worker's publisher validates against (version 3,
+# above, keeps its shape and grows the package lists).
 #   v1 (legacy, still valid): 9 arch-dependent runtime packages x 2 arches = 18 runtime rows.
-#   v2 (this):                the same 9 x 2, PLUS the first-party `Architecture: all`
+#   v2:                       the same 9 x 2, PLUS the first-party `Architecture: all`
 #                             companion `ceralive-modem-support`, emitted as ONE row with
 #                             arch column `all`.
 #
@@ -28,10 +42,10 @@
 #
 # NO `deb_version_suffix:` HEADER — `suffix_scheme: per-source-counter` REPLACES IT.
 #   Releases are differential: each upstream source carries its own rebuild counter
-#   `<upstream>-<rev>~ceralive.N`, and a source that was not rebuilt keeps the counter it
+#   `<upstream>-<rev>~ceralive.N` (or `+ceralive.N` for an above-stock source), and a source that was not rebuilt keeps the counter it
 #   already had. There is therefore NO single truthful suffix value a header could state, so
 #   the generator declares the SCHEME instead of a value and every row keeps carrying its own
-#   version (which it always did — rows are parsed from real filenames, so a carried-forward
+#   version (which it always did — rows are read from each deb, so a carried-forward
 #   deb at an old counter and a freshly built one at a new counter both emit correctly).
 #   Dropping the old header is safe on both sides: apt-worker's publisher/validator reads
 #   NEITHER field (it extracts only tag / closure_version / sizes / rows), and legacy manifests
@@ -43,7 +57,8 @@
 # (the two-set model finalized in todo 1.4). An added, dropped, renamed, or unmapped deb is a
 # hard error — the manifest can never silently under- or over-report the release contents.
 #
-# INPUT   build-root (default: packaging/build) holding <arch>/*.deb from build-stack.sh.
+# INPUT   build-root (default: packaging/build) holding <arch>/*.deb from build-stack.sh and
+#         all/*.deb from build-stack.sh (amd64) and build-companion.sh.
 #         EXPECTED_PACKAGES (env, default: alongside this script) — the frozen package sets.
 # OUTPUT  a manifest at out-file (default: dist/release-manifest.txt), also echoed to stdout.
 #
@@ -63,16 +78,22 @@ EXPECTED="${EXPECTED_PACKAGES:-$HERE/expected-packages.txt}"
 [ -r "$EXPECTED" ] || { echo "generate-release-manifest: cannot read expected-packages '$EXPECTED'" >&2; exit 2; }
 
 # Strip a leading v for the release's own version string (tag guard vetted the shape upstream).
-# NOTE: this is NOT a deb suffix — per-deb versions come from each file's own name (see (d)).
+# NOTE: this is NOT a deb suffix — per-deb versions come from each deb's control data (see (d)).
 VERSION="${TAG#v}"
 
-CLOSURE_VERSION=2
+CLOSURE_VERSION=3
 SUFFIX_SCHEME="per-source-counter"
 
-# The 9 arch-dependent runtime packages, and the arch-all runtime companion.
+# The 14 arch-dependent runtime packages, and the 3 arch-all runtime packages (the companion and
+# network-manager's arch:all binaries).
 RUNTIME_PKGS=(modemmanager libmm-glib0 libmbim-glib4 libmbim-proxy libmbim-utils \
-	libqmi-glib5 libqmi-proxy libqmi-utils libqrtr-glib0)
-ARCH_ALL_RUNTIME_PKGS=(ceralive-modem-support)
+	libqmi-glib5 libqmi-proxy libqmi-utils libqrtr-glib0 \
+	libnm0 network-manager \
+	eapoltest hostapd wpasupplicant)
+ARCH_ALL_RUNTIME_PKGS=(ceralive-modem-support \
+	network-manager-config-connectivity-debian network-manager-l10n)
+
+command -v dpkg-deb >/dev/null 2>&1 || { echo "generate-release-manifest: dpkg-deb is required (deb versions are read from the control data)" >&2; exit 2; }
 INDEX_ARCHES=(arm64 amd64)
 
 is_runtime() {
@@ -81,7 +102,8 @@ is_runtime() {
 	return 1
 }
 
-# Parse "<pkg>_<version>_<arch>.deb" -> pkg / version / arch (version never contains '_').
+# Parse "<pkg>_<version>_<arch>.deb" -> pkg / version / arch (version never contains '_'). The
+# file-name version has no epoch; the manifest's version column comes from dpkg-deb instead.
 deb_field() { # <basename> <pkg|version|arch>
 	local b="${1%.deb}" pkg ver arch
 	arch="${b##*_}"; b="${b%_*}"
@@ -100,20 +122,20 @@ is_arch_all_source() {
 		END { exit(found ? 0 : 1) }
 	' "$EXPECTED"
 }
-expected_set() { # <source> -> its all-artifact package list, sorted-unique
-	awk -v want="[$1 all-artifact]" '
+expected_set() { # <source> [set] -> its all-artifact (or <set>) package list, sorted-unique
+	awk -v want="[$1 ${2:-all-artifact}]" '
 		/^\[/ { h=$0; sub(/[ \t]*#.*$/, "", h); insec=(h==want)?1:0; next }
 		insec { l=$0; sub(/#.*$/, "", l); gsub(/[ \t]+/, "", l); if (l!="") print l }
 	' "$EXPECTED" | LC_ALL=C sort -u
 }
 
-# Reverse map: package -> owning source (across every all-artifact block).
+# Reverse map: package -> owning source (across every all-artifact and indep-artifact block).
 declare -A SOURCE_OF=()
 mapfile -t SOURCES < <(expected_sources)
 for src in "${SOURCES[@]}"; do
 	while IFS= read -r pkg; do
 		[ -n "$pkg" ] && SOURCE_OF["$pkg"]="$src"
-	done < <(expected_set "$src")
+	done < <(expected_set "$src"; expected_set "$src" indep-artifact)
 done
 
 mkdir -p "$(dirname "$OUT")"
@@ -144,14 +166,31 @@ for archdir in "$BUILD_ROOT"/*/; do
 	ls "$archdir"/*.deb >/dev/null 2>&1 || continue
 	arches_seen+=("$arch")
 
-	# Index this arch's debs by package name, and collect the produced package set.
-	declare -A FILE_OF=()
+	# Index this arch's debs by package name, and collect the produced package set. The control
+	# data must agree with the file name, and no test build may pass.
+	declare -A FILE_OF=() VERSION_OF=()
 	for deb in "$archdir"/*.deb; do
-		FILE_OF["$(deb_field "$(basename "$deb")" pkg)"]="$deb"
+		fn="$(basename "$deb")"
+		case "$fn" in
+		*~osbtest*) echo "generate-release-manifest: FAIL CLOSED — [$arch] '$fn' is a test build (~osbtest); test builds never enter a release" >&2; exit 3 ;;
+		esac
+		ctl_pkg="$(dpkg-deb -f "$deb" Package 2>/dev/null)" || { echo "generate-release-manifest: FAIL CLOSED — [$arch] '$fn' is not a readable .deb" >&2; exit 3; }
+		ctl_ver="$(dpkg-deb -f "$deb" Version)"
+		ctl_arch="$(dpkg-deb -f "$deb" Architecture)"
+		case "$ctl_ver" in
+		*~osbtest*) echo "generate-release-manifest: FAIL CLOSED — [$arch] '$fn' has test-build version '$ctl_ver'" >&2; exit 3 ;;
+		esac
+		if [ "$ctl_pkg" != "$(deb_field "$fn" pkg)" ] || [ "${ctl_ver#*:}" != "$(deb_field "$fn" version)" ] ||
+			[ "$ctl_arch" != "$(deb_field "$fn" arch)" ] || [ "$ctl_arch" != "$arch" ]; then
+			echo "generate-release-manifest: FAIL CLOSED — [$arch] '$fn' control data ($ctl_pkg $ctl_ver $ctl_arch) disagrees with its file name or directory" >&2
+			exit 3
+		fi
+		FILE_OF["$ctl_pkg"]="$deb"
+		VERSION_OF["$ctl_pkg"]="$ctl_ver"
 	done
 	produced_sorted="$(printf '%s\n' "${!FILE_OF[@]}" | LC_ALL=C sort -u)"
 
-	# A build directory is either an INDEX-ARCH directory (arm64/amd64, holding the four
+	# A build directory is either an INDEX-ARCH directory (arm64/amd64, holding the
 	# upstream sources' arch-dependent debs) or the single ARCH-ALL directory. Every check
 	# below is scoped to its kind: without that, build/all would be required to contain
 	# modemmanager and every per-arch dir would be required to contain the companion.
@@ -174,15 +213,19 @@ for archdir in "$BUILD_ROOT"/*/; do
 		[ -n "${SOURCE_OF[$p]:-}" ] || { echo "generate-release-manifest: FAIL CLOSED — [$arch] produced package '$p' is in no expected all-artifact set" >&2; rc=3; }
 	done <<< "$produced_sorted"
 
-	# (c) Per-source EQUALITY: produced set for this source == its all-artifact set,
-	#     over only the sources that belong in THIS directory's kind.
+	# (c) Per-source EQUALITY: produced set for this source == its expected set for THIS
+	#     directory's kind: in build/all an arch-all source's all-artifact set or a mixed source's
+	#     indep-artifact set, in build/<arch> a non-arch-all source's all-artifact set.
 	for src in "${SOURCES[@]}"; do
 		if is_arch_all_source "$src"; then
 			[ "$dir_is_arch_all" -eq 1 ] || continue
+			want="$(expected_set "$src")"
+		elif [ "$dir_is_arch_all" -eq 1 ]; then
+			want="$(expected_set "$src" indep-artifact)"
+			[ -n "$want" ] || continue
 		else
-			[ "$dir_is_arch_all" -eq 0 ] || continue
+			want="$(expected_set "$src")"
 		fi
-		want="$(expected_set "$src")"
 		# `|| true`: the filter's last test can be a non-match (exit 1); pipefail would else
 		# abort. An empty `got` simply fails the equality below, closed.
 		got="$(printf '%s\n' "$produced_sorted" | while IFS= read -r p; do [ "${SOURCE_OF[$p]:-}" = "$src" ] && printf '%s\n' "$p"; done | LC_ALL=C sort -u)" || true
@@ -199,7 +242,7 @@ for archdir in "$BUILD_ROOT"/*/; do
 		[ -n "$pkg" ] || continue
 		deb="${FILE_OF[$pkg]}"
 		fn="$(basename "$deb")"
-		ver="$(deb_field "$fn" version)"
+		ver="${VERSION_OF[$pkg]}"
 		sha="$(sha256sum "$deb" | awk '{print $1}')"
 		if is_runtime "$pkg"; then
 			role=runtime
@@ -215,7 +258,7 @@ for archdir in "$BUILD_ROOT"/*/; do
 		total_all=$((total_all + 1))
 	done <<< "$produced_sorted"
 
-	unset FILE_OF
+	unset FILE_OF VERSION_OF
 done
 
 {

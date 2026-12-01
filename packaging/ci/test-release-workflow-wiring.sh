@@ -100,7 +100,7 @@ CHECKOUT_LINE="$(line_of '- name: Checkout the resolved commit')"
 RESOLVE_LINE="$(line_of '- name: Resolve previous release + fetch its manifest (once)')"
 DETECT_LINE="$(line_of '- name: Detect changed sources (per-source verdicts)')"
 STAGE_LINE="$(line_of '- name: Stage carry-forward debs (unchanged sources, sha256-verified)')"
-BUILD_STEP_LINE="$(line_of '- name: Build the MM 1.24 stack (.deb)')"
+BUILD_STEP_LINE="$(line_of '- name: Build the upstream sources (.deb)')"
 BUILD_CALL_LINE="$(line_of 'packaging/ci/build-stack.sh amd64')"
 COMPANION_LINE="$(line_of_invocation 'packaging/ci/build-companion\.sh')"
 MANIFEST_LINE="$(line_of 'run: bash packaging/ci/generate-release-manifest.sh')"
@@ -126,7 +126,7 @@ done
 assert_before "Checkout the resolved commit" "$CHECKOUT_LINE" "Resolve previous release" "$RESOLVE_LINE"
 assert_before "Resolve previous release" "$RESOLVE_LINE" "Detect changed sources" "$DETECT_LINE"
 assert_before "Detect changed sources" "$DETECT_LINE" "Stage carry-forward debs" "$STAGE_LINE"
-assert_before "Stage carry-forward debs" "$STAGE_LINE" "Build the MM 1.24 stack" "$BUILD_STEP_LINE"
+assert_before "Stage carry-forward debs" "$STAGE_LINE" "Build the upstream sources" "$BUILD_STEP_LINE"
 assert_before "Stage carry-forward debs" "$STAGE_LINE" "build-stack.sh invocation" "$BUILD_CALL_LINE"
 assert_before "build-stack.sh invocation" "$BUILD_CALL_LINE" "companion build" "$COMPANION_LINE"
 assert_before "companion build" "$COMPANION_LINE" "generate-release-manifest.sh" "$MANIFEST_LINE"
@@ -160,7 +160,8 @@ fi
 build_deb_start="$(line_of 'build-deb:')"
 publish_npm_start="$(line_of 'publish-npm:')"
 if [ -n "$build_deb_start" ] && [ -n "$publish_npm_start" ]; then
-	if sed -n "${build_deb_start},${publish_npm_start}p" "$WORKFLOW" | grep -qE '^ +fetch-depth: 0$'; then
+	# grep reads its whole input (no -q): under pipefail an early-exiting grep -q can SIGPIPE sed.
+	if sed -n "${build_deb_start},${publish_npm_start}p" "$WORKFLOW" | grep -E '^ +fetch-depth: 0$' >/dev/null; then
 		ok "build-deb's checkout carries fetch-depth: 0 (full history + tags reachable)"
 	else
 		bad "build-deb's checkout has NO fetch-depth: 0 — detection would force-all every release"

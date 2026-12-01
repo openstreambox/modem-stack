@@ -8,6 +8,12 @@
 #   `[<source> all-artifact]` set frozen in expected-packages.txt (the two-set model finalized
 #   in todo 1.4: declared arch-dependent stanzas + enumerated -dbgsym outputs).
 #
+# ARCHITECTURE-INDEPENDENT BINARIES
+#   A .changes whose `Architecture:` field lists `all` (network-manager's amd64 `-b` build) must
+#   ALSO contain exactly the `[<source> indep-artifact]` set; one that does not list `all` must
+#   contain none of it. So the amd64 set is all-artifact + indep-artifact and the arm64 set is
+#   all-artifact alone.
+#
 # WHY EQUALITY, NOT A COUNT
 #   A `>=` or count-based check passes an add+remove that nets to the same size (a silent
 #   rename, or a dropped runtime package masked by a new -dbgsym). Set EQUALITY catches it and
@@ -23,6 +29,9 @@
 #   3  a set differs (names the source + the exact missing/unexpected packages).
 #   2  usage / unreadable input / a source with no [all-artifact] block.
 set -euo pipefail
+# sort and comm must agree on one collation; under a UTF-8 locale `libnm-dev`/`libnm0` order
+# differs between them and comm reports unsorted input.
+export LC_ALL=C
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHANGES_DIR="${1:-}"
@@ -44,13 +53,17 @@ changes_binaries() {
 	' "$1" | tr ' ' '\n' | sed '/^$/d' | sort -u
 }
 
-# The `[<source> all-artifact]` block of expected-packages.txt (inline/# comments stripped).
+# A `[<source> <set>]` block of expected-packages.txt (inline/# comments stripped); <set> defaults
+# to all-artifact.
 expected_set() {
-	awk -v want="[$1 all-artifact]" '
+	awk -v want="[$1 ${2:-all-artifact}]" '
 		/^\[/ { h=$0; sub(/[ \t]*#.*$/, "", h); insec=(h==want)?1:0; next }
 		insec { l=$0; sub(/#.*$/, "", l); gsub(/[ \t]+/, "", l); if (l!="") print l }
 	' "$EXPECTED" | sort -u
 }
+
+# 0 when a .changes `Architecture:` field lists `all`.
+changes_has_all() { awk '/^Architecture:/ { for (i=2; i<=NF; i++) if ($i=="all") f=1; exit } END { exit !f }' "$1"; }
 
 shopt -s nullglob
 changes_files=("$CHANGES_DIR"/*.changes)
@@ -65,6 +78,14 @@ for ch in "${changes_files[@]}"; do
 	if [ -z "$want" ]; then
 		echo "FAIL [${src}] no [${src} all-artifact] block in $(basename "$EXPECTED")" >&2
 		rc=3; continue
+	fi
+	if changes_has_all "$ch"; then
+		indep="$(expected_set "$src" indep-artifact)"
+		if [ -z "$indep" ]; then
+			echo "FAIL [${src}] $(basename "$ch") lists Architecture: all but there is no [${src} indep-artifact] block" >&2
+			rc=3; continue
+		fi
+		want="$(printf '%s\n%s\n' "$want" "$indep" | sort -u)"
 	fi
 	echo "  expected all-artifact set ($(printf '%s\n' "$want" | grep -c .)):"
 	printf '%s\n' "$want" | sed 's/^/    /'

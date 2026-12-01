@@ -1,7 +1,11 @@
 name: Upstream freshness watch
 
 # Weekly check: has a newer STABLE release of ModemManager / libmbim / libqmi / libqrtr-glib
-# (or of its Debian salsa packaging tag) appeared since we pinned?
+# (or of its Debian salsa packaging tag) appeared since we pinned? And for network-manager and
+# wpa, which rebuild the target suite's own revision with a patch series: does trixie,
+# trixie-security or trixie-updates now ship a newer revision (a point release or a `+deb13uN`
+# update) that would sort above our `+ceralive.N` rebuild? Such a revision must be rebuilt as
+# `<that version>+ceralive.N`.
 #
 # ISSUE-ONLY, BY DESIGN. This workflow opens or updates ONE labelled issue and does nothing
 # else. It never edits packaging/upstream-pins.yaml and it never dispatches a build — bumping
@@ -9,7 +13,7 @@ name: Upstream freshness watch
 # packaging/ci/verify-upstream-pins.sh (the four-link provenance chain). That is why the job
 # escalates only `issues: write` and holds no dispatch token.
 #
-# THE DEV-SERIES FILTER IS THE POINT. All four sources publish their unstable train on the same
+# THE DEV-SERIES FILTER IS THE POINT. The four ModemManager-stack sources publish their unstable train on the same
 # tag namespace as their releases (ModemManager 1.25.95 -> Debian *experimental*), so a naive
 # "newest tag wins" watch would file a bump request for a development snapshot roughly every
 # other week and train everyone to ignore it. packaging/ci/check-upstream-freshness.sh applies
@@ -37,7 +41,7 @@ concurrency:
 
 jobs:
   watch:
-    name: Compare the pins against upstream + Debian salsa stable tags
+    name: Compare the pins against upstream + Debian salsa stable tags and the trixie suites
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -46,13 +50,15 @@ jobs:
       issues: write
     env:
       ISSUE_LABEL: upstream-freshness
-      ISSUE_TITLE: "Upstream freshness: a newer stable ModemManager-stack release is available"
+      ISSUE_TITLE: "Upstream freshness: a newer stable release of a pinned source is available"
     steps:
       - uses: actions/checkout@v7
 
       # `runner.temp` is unavailable in a job-level `env:` block, so the body path is declared
       # per step. It stays out of the checkout so the workspace is never dirtied.
-      - name: Enumerate upstream + salsa tags and compare against the pins
+      # The suite-tracked sources read each suite's Sources.xz with curl + xz and compare
+      # revisions with dpkg; all three are on the hosted Ubuntu runner.
+      - name: Enumerate upstream + salsa tags and suite revisions, compare against the pins
         id: check
         env:
           ISSUE_BODY_FILE: ${{ runner.temp }}/upstream-freshness-issue.md

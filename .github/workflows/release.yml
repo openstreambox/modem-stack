@@ -1,7 +1,8 @@
 name: Release
 
 # The SINGLE release workflow — it owns BOTH artifacts: the npm package
-# @ceralive/modem-control AND the ModemManager-stack .debs. There is deliberately NO
+# @ceralive/modem-control AND the rebuilt .debs (the ModemManager stack, NetworkManager and
+# wpa_supplicant; the source list is packaging/ci/stack-sources.sh). There is deliberately NO
 # separate release-packaging workflow. Manually dispatched with the unified SemVer tag.
 #
 # Job graph (STRICTLY sequential — each gates the next):
@@ -272,8 +273,8 @@ jobs:
       # Differential rebuilds. VERDICTS_FILE supplies the build set EXPLICITLY — the script's
       # build-all default when neither VERDICTS_FILE nor BUILD_SOURCES is set is a local-dev
       # convenience and must never be what CI relies on. PREV_MANIFEST_FILE is the file resolved
-      # above, reused rather than re-fetched, and is what each rebuilt source's next ~ceralive.N
-      # counter is derived from. RELEASE_VERSION injects into a COPY of each changelog inside the
+      # above, reused rather than re-fetched, and is what each rebuilt source's next counter
+      # (`~ceralive.N`, or `+ceralive.N` for network-manager and wpa) is derived from. RELEASE_VERSION injects into a COPY of each changelog inside the
       # container (the committed tree is never mutated). A zero-build run starts no container at
       # all and still asserts the merged runtime closure over the carried set.
       #
@@ -281,7 +282,11 @@ jobs:
       # staged-only debs is proven by contract fixtures (packaging/ci/test-build-stack-differential.sh,
       # test-suffix-coherence-manifest.sh) and by static wiring proof (test-release-workflow-wiring.sh).
       # Full end-to-end proof lands at the FIRST REAL RELEASE RUN; it is deliberately not simulated.
-      - name: Build the MM 1.24 stack (.deb) — amd64 + arm64
+      #
+      # network-manager's Architecture: all binaries are built by the amd64 run only, into
+      # packaging/build/all/ beside the companion (built below); the arm64 run neither builds nor
+      # removes them.
+      - name: Build the upstream sources (.deb) — amd64 + arm64
         env:
           RELEASE_VERSION: ${{ github.event.inputs.tag }}
           VERDICTS_FILE: verdicts.txt
@@ -298,15 +303,18 @@ jobs:
           packaging/ci/test-package-contract.sh amd64
           packaging/ci/test-package-contract.sh arm64
 
-      # Daemon smoke: system D-Bus + polkit + NetworkManager 1.42, start MM, busctl
-      # introspect the root ObjectManager, mmcli --version == pinned tag, udev/FCC/GIR/Vala paths.
+      # Daemon smoke: system D-Bus + polkit, start MM, busctl introspect the root ObjectManager,
+      # mmcli --version == pinned tag, udev/FCC/GIR/Vala paths; then the rebuilt wpa_supplicant
+      # and NetworkManager (upgraded over stock without --allow-downgrades) take their bus names
+      # and report the pinned versions.
       - name: Daemon smoke (amd64)
         run: packaging/ci/daemon-smoke.sh amd64
 
       # The first-party companion is Architecture: all, so it is built EXACTLY ONCE into
       # packaging/build/all/. Building it per-arch would produce two byte-different files
       # claiming the same package/version key, which the APT publisher's immutable-key rule
-      # would (correctly) refuse. It shares nothing with the four zero-patch upstream sources.
+      # would (correctly) refuse. It shares nothing with the upstream sources' build; it only
+      # lands in the same packaging/build/all/ directory as network-manager's arch:all debs.
       - name: "Build the first-party companion .deb (Architecture: all)"
         env:
           RELEASE_VERSION: ${{ github.event.inputs.tag }}

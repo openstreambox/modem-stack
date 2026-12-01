@@ -1,7 +1,7 @@
-# upstream-pins.yaml — provenance-verified pin manifest for the ModemManager stack.
+# upstream-pins.yaml — provenance-verified pin manifest for the rebuilt upstream sources.
 #
 # WHAT THIS IS
-#   The four upstream sources CeraLive rebuilds for the target suite (trixie), each pinned to an EXACT
+#   The upstream sources CeraLive rebuilds for the target suite (trixie), each pinned to an EXACT
 #   upstream release tag and its matching Debian packaging (salsa) tag. Every field is
 #   real, resolved data — never a placeholder. `packaging/ci/verify-upstream-pins.sh`
 #   re-checks every field in an isolated GNUPGHOME and fails closed on any drift.
@@ -163,3 +163,57 @@ sources:
     dsc_checksums_sha256: |
       b57068934577b0070c2f180f3dfcd115ce19efec10aeaf877b8a99c9226aaa2c 29521 libqrtr-glib_1.4.0.orig.tar.gz
       3feec39c03c29824a6ce30b3beff6188501e771abca44eff64d9a267f0598241 5084 libqrtr-glib_1.4.0-1.debian.tar.xz
+
+  # ---- Wi-Fi stack (openstreambox release line) -----------------------------------------------
+  # network-manager and wpa replace packages the device image already installs from trixie, so
+  # their pins are trixie's own revisions (not salsa's newest tag) and their rebuild versions sort
+  # ABOVE stock (`<debian-version>+ceralive.N`, see docs/VERSIONING.md). Freshness tracks the
+  # trixie, trixie-security and trixie-updates suites. The wpa salsa tag spells the epoch as `%`
+  # (`debian/2%2.10-24` is Debian version `2:2.10-24`); read-pin.sh maps it back.
+  network-manager:
+    upstream_tag: "1.52.1"
+    upstream_repo: "https://gitlab.freedesktop.org/NetworkManager/NetworkManager.git"
+    upstream_tag_sha: "99671a5ecdc29ef86883288b9ffe14d112c9d926"
+    upstream_commit_sha: "826e37b175368a9ce761a575adec520b83958742"
+    signer_fingerprint: "09B3AC2ECB169C904345CC546AE1DF0D608F22DC"
+    signer_key_file: "keys/09B3AC2ECB169C904345CC546AE1DF0D608F22DC.asc"
+    orig_tar_name: "network-manager_1.52.1.orig.tar.bz2"
+    orig_tar_url: "https://deb.debian.org/debian/pool/main/n/network-manager/network-manager_1.52.1.orig.tar.bz2"
+    orig_tar_sha256: "8997dafb8131599134f75ecb2fcdc2d3ea977129796f2ea8b628a05702e6b7de"
+    salsa_repo: "https://salsa.debian.org/utopia-team/network-manager.git"
+    salsa_tag: "debian/1.52.1-1"
+    salsa_tag_sha: "9ce6c9ce6540667b51111b7ec9812f5d48aeb7e2"
+    salsa_commit_sha: "e0a3970cd0ea64b36773deae96366bbe7d1efbee"
+    dsc_url: "https://deb.debian.org/debian/pool/main/n/network-manager/network-manager_1.52.1-1.dsc"
+    dsc_sha256: "41656f70ddec8ddd7c1455f25dc5d2a9376c05cf10fe81ae43e34ee5a32831b7"
+    dsc_signer: "Michael Biebl <email@michaelbiebl.de>"
+    debian_tar_name: "network-manager_1.52.1-1.debian.tar.xz"
+    debian_tar_url: "https://deb.debian.org/debian/pool/main/n/network-manager/network-manager_1.52.1-1.debian.tar.xz"
+    debian_tar_sha256: "6e0c8bfa07315045da2c7ed3aabdd2680665dc7ee9aa565b4a83d48f8fffb9c4"
+    dsc_checksums_sha256: |
+      8997dafb8131599134f75ecb2fcdc2d3ea977129796f2ea8b628a05702e6b7de 8394935 network-manager_1.52.1.orig.tar.bz2
+      6e0c8bfa07315045da2c7ed3aabdd2680665dc7ee9aa565b4a83d48f8fffb9c4 58068 network-manager_1.52.1-1.debian.tar.xz
+
+  wpa:
+    upstream_tag: "hostap_2_10"
+    upstream_repo: "https://git.w1.fi/hostap.git"
+    upstream_tag_sha: "72d4ca2fca983adbec82b0ef64dfcc2c9b971f5e"
+    upstream_commit_sha: "cff80b4f7d3c0a47c052e8187d671710f48939e4"
+    signer_fingerprint: "83DCD17F44B22CC83656EDA1E8446B4AC8C77261"
+    signer_key_file: "keys/83DCD17F44B22CC83656EDA1E8446B4AC8C77261.asc"
+    orig_tar_name: "wpa_2.10.orig.tar.xz"
+    orig_tar_url: "https://deb.debian.org/debian/pool/main/w/wpa/wpa_2.10.orig.tar.xz"
+    orig_tar_sha256: "b39f85be9d8fd58adee1acae3735ec0a1f7bdc460fe3f6fd76a1d57e9ac910c6"
+    salsa_repo: "https://salsa.debian.org/debian/wpa.git"
+    salsa_tag: "debian/2%2.10-24"
+    salsa_tag_sha: "4c0794ca9fa8fd84ed01f57dfcea6803a037d238"
+    salsa_commit_sha: "2414487d6e3f78317d85d6c20188d36cc7967dc7"
+    dsc_url: "https://deb.debian.org/debian/pool/main/w/wpa/wpa_2.10-24.dsc"
+    dsc_sha256: "78e9a5913fa5f398a6ce8d8bcfb0ff1ab2f210363ee0b81225f3d524990bcb25"
+    dsc_signer: "Andrej Shadura <andrew@shadura.me>"
+    debian_tar_name: "wpa_2.10-24.debian.tar.xz"
+    debian_tar_url: "https://deb.debian.org/debian/pool/main/w/wpa/wpa_2.10-24.debian.tar.xz"
+    debian_tar_sha256: "50a74de691e325e7ac4b35be61d0e0309231c6ec06be0b797fb8715118384c3f"
+    dsc_checksums_sha256: |
+      b39f85be9d8fd58adee1acae3735ec0a1f7bdc460fe3f6fd76a1d57e9ac910c6 2549336 wpa_2.10.orig.tar.xz
+      50a74de691e325e7ac4b35be61d0e0309231c6ec06be0b797fb8715118384c3f 95064 wpa_2.10-24.debian.tar.xz

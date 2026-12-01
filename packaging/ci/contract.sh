@@ -31,6 +31,8 @@ require() {
 
 require "README.md"
 require "SUITE-ADAPTATIONS.md"
+require "ci/stack-sources.sh"
+require "ci/apply-test-patches.sh"
 require "ci/tag-guard.sh"
 require "ci/test-tag-guard.sh"
 require "ci/detect-changed-sources.sh"
@@ -54,6 +56,12 @@ require "ci/test-check-upstream-freshness.sh"
 require "ci/build-companion.sh"
 require "ci/test-companion-chroot.sh"
 require "ci/companion-inventory.txt"
+require "network-manager/debian/control"
+require "network-manager/debian/rules"
+require "network-manager/test-build.sh"
+require "wpa/debian/control"
+require "wpa/debian/rules"
+require "wpa/test-build.sh"
 require "ceralive-modem-support/debian/control"
 require "ceralive-modem-support/debian/rules"
 require "ceralive-modem-support/debian/legacy-etc-overrides.sha256"
@@ -135,6 +143,13 @@ bash "$HERE/test-check-upstream-freshness.sh" >/dev/null
 # PR-lane run, so a `-1`-vs-`-2` revision drift fails closed before any ordering proof.
 MM_BASE="$(bash "$HERE/read-pin.sh" modemmanager --base-version)"
 echo "  ok: pin reader resolves ModemManager base $MM_BASE (changelog top == salsa_tag suffix)"
+# The above-stock sources: the wpa salsa tag spells its epoch `%` (DEP-14), the changelog `:`.
+NM_BASE="$(bash "$HERE/read-pin.sh" network-manager --base-version)"
+WPA_BASE="$(bash "$HERE/read-pin.sh" wpa --base-version)"
+echo "  ok: pin reader resolves network-manager base $NM_BASE and wpa base $WPA_BASE"
+
+# shellcheck source=stack-sources.sh
+. "$HERE/stack-sources.sh"
 
 # Version injection must run WITHOUT mutating the committed debian/changelog files. Now that
 # the recipes carry real changelogs (A5.1), `inject-deb-version.sh --dev` would dch-rewrite
@@ -149,18 +164,24 @@ for item in "$PKG_ROOT"/*; do
 	cp -a "$item" "$TMP/"
 done
 if command -v dch >/dev/null 2>&1; then
-	for source_key in libqrtr-glib libmbim libqmi modemmanager; do
+	for source_key in "${STACK_SOURCES[@]}"; do
 		( cd "$TMP" && bash ci/inject-deb-version.sh --source "$source_key" --dev >/dev/null )
 	done
-	# The copy's changelogs must now carry the dev suffix; the SOURCE tree must not.
-	for src in ModemManager libmbim libqmi libqrtr-glib; do
+	# The copy's changelogs must now carry the dev suffix (`~ceralive0.0.0~dev`, or
+	# `+ceralive.0~dev` for an above-stock source); the SOURCE tree must not.
+	for source_key in "${STACK_SOURCES[@]}"; do
+		src="$(stack_recipe_dir "$source_key")"
 		cl="$PKG_ROOT/$src/debian/changelog"
 		[ -f "$cl" ] || continue
-		if grep -q '~ceralive' "$cl"; then
+		if head -n1 "$cl" | grep -q 'ceralive'; then
 			echo "  FAIL: committed $src/debian/changelog was mutated by injection"; fail=1
 		fi
-		if ! grep -q '~ceralive0.0.0~dev' "$TMP/$src/debian/changelog" 2>/dev/null; then
-			echo "  FAIL: injection did not write the dev suffix into the copy for $src"; fail=1
+		case "$(stack_suffix_mode "$source_key")" in
+		above-stock) want='+ceralive.0~dev' ;;
+		*) want='~ceralive0.0.0~dev' ;;
+		esac
+		if ! head -n1 "$TMP/$src/debian/changelog" 2>/dev/null | grep -qF "$want"; then
+			echo "  FAIL: injection did not write the dev suffix '$want' into the copy for $src"; fail=1
 		fi
 	done
 	echo "  ok: injection wrote to the copy; committed changelogs untouched"
@@ -182,6 +203,16 @@ if command -v dpkg >/dev/null 2>&1; then
 		echo "  FAIL: comparator is always-true (0.2.0 lt 0.1.0)"; fail=1
 	fi
 	echo "  ok: tilde ordering holds"
+
+	# Above-stock: stock -> ours is a plain upgrade, and a Debian update sorts above ours until
+	# it is rebuilt on (suffix-contract.sh's above_stock_chain; wpa proves it with an epoch).
+	# shellcheck source=suffix-contract.sh
+	. "$HERE/suffix-contract.sh"
+	for base in "$NM_BASE" "$WPA_BASE"; do
+		echo "  running above-stock ordering proofs (base $base)..."
+		prove_chain_ordered "$base" above_stock_chain >/dev/null || { prove_chain_ordered "$base" above_stock_chain | grep FAIL; fail=1; }
+	done
+	echo "  ok: above-stock ordering holds"
 fi
 
 if [ "$fail" -eq 0 ]; then

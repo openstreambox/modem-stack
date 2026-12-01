@@ -14,7 +14,11 @@
 #   libmbim=changed|unchanged
 #   libqmi=changed|unchanged
 #   modemmanager=changed|unchanged
+#   network-manager=changed|unchanged
+#   wpa=changed|unchanged
 #   mode=differential|force-all
+#
+#   The source list and its order come from stack-sources.sh (STACK_SOURCES).
 #
 #   Source names are the upstream-pins.yaml PIN KEYS (lowercase `modemmanager`), not the
 #   packaging directory names (`ModemManager`) — the mapping is NON-IDENTITY and is the same
@@ -26,7 +30,9 @@
 #   A source is `changed` when the diff `<prev>..HEAD` touched either
 #     * `packaging/<Source>/**`                    — its checked-in debian/ recipe, or
 #     * that source's own block in `packaging/upstream-pins.yaml` — compared BLOCK-SCOPED, so a
-#       comment edit or a neighbouring source's pin bump does not implicate it.
+#       comment edit or a neighbouring source's pin bump does not implicate it,
+#   or when the previous manifest carries no row for it (a source new to the pipeline has
+#   nothing to carry forward, so it must be built).
 #
 # FORCE-ALL (every source `changed`, `mode=force-all`, reason logged)
 #   1. A SHARED INPUT changed — `packaging/ci/**` (which subsumes `ci/expected-packages.txt`)
@@ -45,7 +51,7 @@
 # THE COMPANION IS NOT PART OF DETECTION
 #   `ceralive-modem-support` is never enumerated and never verdicted — it ALWAYS rebuilds
 #   (apt-worker's health check greps `^Version: <pin>$`, which only the companion's bare
-#   version can satisfy). A companion-only change therefore leaves all four sources
+#   version can satisfy). A companion-only change therefore leaves every upstream source
 #   `unchanged`; that is correct, not a miss.
 #
 # PREVIOUS-RELEASE RESOLUTION — `gh release list`, NEVER `git describe`
@@ -121,11 +127,16 @@ PKG_REL="${PKG_ROOT#"$REPO_ROOT"/}"
 [ "$PKG_REL" != "$PKG_ROOT" ] || die "packaging root '$PKG_ROOT' is not under repository root '$REPO_ROOT'"
 PINS_REL="$PKG_REL/upstream-pins.yaml"
 
-# ---- contract constants (mirrored from build-stack.sh:41,46) -----------------------------
-# Bootstrap order — the order a differential build must walk the selected set in.
-BUILD_ORDER=(libqrtr-glib libmbim libqmi ModemManager)
+# ---- contract constants (stack-sources.sh, shared with build-stack.sh) ---------------------
+# shellcheck source=stack-sources.sh
+. "$HERE/stack-sources.sh"
+# Bootstrap order (packaging directory names) — the order a differential build must walk the
+# selected set in.
+BUILD_ORDER=()
+for _s in "${STACK_SOURCES[@]}"; do BUILD_ORDER+=("$(stack_recipe_dir "$_s")"); done
+unset _s
 # packaging dir -> upstream-pins.yaml source key. NON-IDENTITY: only ModemManager differs.
-pin_key() { case "$1" in ModemManager) echo modemmanager ;; *) echo "$1" ;; esac; }
+pin_key() { stack_pin_key "$1"; }
 
 # The list of source names under `sources:` — byte-identical to read-pin.sh's /
 # verify-upstream-pins.sh's reader, deliberately the SAME parser rather than a second one.
@@ -148,7 +159,7 @@ pins_block() { # <source-key>  (manifest text on stdin)
 	'
 }
 
-# The pinned set and the declared bootstrap set must agree. A fifth pinned source added without
+# The pinned set and the declared bootstrap set must agree. A new pinned source added without
 # updating this detector would otherwise be silently un-detected — i.e. carried forward forever.
 pinned_sorted="$(yaml_sources | LC_ALL=C sort)"
 declared_sorted="$(for d in "${BUILD_ORDER[@]}"; do pin_key "$d"; done | LC_ALL=C sort)"
@@ -173,6 +184,7 @@ PREV_TAG_RESOLVED=""
 HEAD_REF_RESOLVED="${HEAD_REF:-HEAD}"
 CHANGED_FILES=""
 MANIFEST_TMP=""
+PREV_MANIFEST_PATH=""
 
 cleanup() { [ -n "$MANIFEST_TMP" ] && rm -rf "$MANIFEST_TMP"; return 0; }
 trap cleanup EXIT
@@ -255,6 +267,8 @@ resolve() {
 		return
 	fi
 
+	PREV_MANIFEST_PATH="$manifest"
+
 	# --- the diff -----------------------------------------------------------------------------
 	git rev-parse --verify --quiet "$HEAD_REF_RESOLVED^{commit}" >/dev/null ||
 		die "HEAD ref '$HEAD_REF_RESOLVED' does not resolve to a commit in '$REPO_ROOT'"
@@ -292,6 +306,12 @@ pins_block_changed() { # <source-key> -> 0 when this source's pin block differs 
 	[ "$prev" != "$cur" ]
 }
 
+# 0 when the previous manifest has at least one package row whose source column is <key>.
+# Rows are `build_arch package source version role filename sha256`; header lines carry a colon.
+manifest_has_source() { # <source-key>
+	awk -v src="$1" 'NF == 7 && $1 !~ /:$/ && $3 == src { found=1 } END { exit found ? 0 : 1 }' "$PREV_MANIFEST_PATH"
+}
+
 if [ "$FORCED" -eq 1 ]; then
 	for dir in "${BUILD_ORDER[@]}"; do VERDICT["$(pin_key "$dir")"]=changed; done
 	log "mode=force-all — $FORCE_REASON"
@@ -320,6 +340,12 @@ else
 		if [ "$verdict" = unchanged ] && [ "$pins_touched" -eq 1 ] && pins_block_changed "$key"; then
 			verdict=changed
 			why="pin block [$key] in '$PINS_REL'"
+		fi
+
+		# A source the previous release never built (new to the pipeline) has nothing to carry.
+		if [ "$verdict" = unchanged ] && ! manifest_has_source "$key"; then
+			verdict=changed
+			why="no row for '$key' in the previous manifest; there is nothing to carry forward"
 		fi
 
 		VERDICT["$key"]="$verdict"

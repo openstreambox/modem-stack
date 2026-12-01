@@ -39,14 +39,16 @@
 #   (every closure_version-2 manifest does) is normal input rather than an error.
 #
 # GITHUB ASSET-NAME RECONCILIATION (the inverse of reconcile-release-assets.sh)
-#   The uploader stages every asset under a sanitized basename — `target="${src//\~/.}"` — so the
+#   The uploader stages every asset under a sanitized basename (`~` and `+` become `.`), so the
 #   canonical `libqmi-glib5_1.38.0-1~ceralive1.1.0_amd64.deb` is STORED on the release as
-#   `libqmi-glib5_1.38.0-1.ceralive1.1.0_amd64.deb`. Going back the other way cannot simply
-#   substitute `.`→`~` (the name is full of legitimate dots), so each `~` becomes a single-char
-#   glob wildcard `?` and every other character stays anchored — apt-worker's `modem_asset_glob`
+#   `libqmi-glib5_1.38.0-1.ceralive1.1.0_amd64.deb`, and an above-stock
+#   `wpasupplicant_2.10-24+ceralive.1_amd64.deb` as `wpasupplicant_2.10-24.ceralive.1_amd64.deb`.
+#   Going back the other way cannot simply substitute `.` (the name is full of legitimate dots),
+#   so each `~` and `+` becomes a single-char glob wildcard `?` and every other character stays
+#   anchored — apt-worker's `modem_asset_glob`
 #   discipline. EXACTLY ONE asset must match: zero means the release does not carry it, and two
-#   (both the `~` and the `.` spelling present) means the name is ambiguous. Either is fail-closed.
-#   The staged file always lands under the CANONICAL `~` name, which is what dpkg orders on and
+#   (both the canonical and the `.` spelling present) means the name is ambiguous. Either is fail-closed.
+#   The staged file always lands under the CANONICAL name, which is what dpkg orders on and
 #   what the next manifest must report.
 #
 # FAIL CLOSED, ALWAYS NAMING THE OFFENDING ROW/FILE
@@ -71,10 +73,10 @@
 # STAGING LAYOUT
 #   `<build-root>/<build_arch>/<canonical filename>` — the same gitignored tree
 #   `build-stack.sh` writes freshly built debs into and `generate-release-manifest.sh` reads.
-#   `build_arch` is taken verbatim from manifest column 1, so an `all` row would land in
-#   `build/all/`. Only the companion is ever `Architecture: all`, and the companion is never
-#   carried — an upstream source's rows are always arch-dependent — so `build/all/` should never
-#   be created here. It is handled rather than assumed, and loudly logged if it ever happens.
+#   `build_arch` is taken verbatim from manifest column 1, so an `all` row lands in `build/all/`.
+#   network-manager builds Architecture: all binaries (closure_version 3), so an unchanged
+#   network-manager carries its `all` rows there, beside the arch-dependent ones; build-stack.sh
+#   seeds them from build/all/ and the manifest generator checks them there.
 #
 # SEAMS (all optional; they exist so the contract test runs offline, with no gh and no network)
 #   PREV_MANIFEST_FILE     Read the previous release manifest from this local path; skips
@@ -281,10 +283,11 @@ else
 	log "release assets: downloaded per row from release '$PREV_TAG'"
 fi
 
-# Canonical `~ceralive…` filename -> the glob that matches whatever name the release stores it
-# under. The uploader sanitizes `~`→`.`, so each `~` becomes a single-char wildcard while every
-# other character stays anchored. INVERSE of reconcile-release-assets.sh's `${src//\~/.}`.
-asset_glob() { printf '%s\n' "${1//\~/?}"; }
+# Canonical `~ceralive…`/`+ceralive…` filename -> the glob that matches whatever name the release
+# stores it under. The uploader sanitizes `~` and `+` to `.`, so each becomes a single-char
+# wildcard while every other character stays anchored. INVERSE of reconcile-release-assets.sh's
+# sanitization.
+asset_glob() { local g="${1//\~/?}"; printf '%s\n' "${g//+/?}"; }
 
 # Put the row's asset at <dest>, resolving the stored (possibly mangled) name into the global
 # RESOLVED_ASSET so callers can report which asset a failure came from. Deliberately NOT a
@@ -374,8 +377,11 @@ while IFS= read -r row; do
 	case "$filename" in
 	*/* | "") refuse "manifest row for package '$package' has an unusable filename '$filename'" ;;
 	esac
+	case "$filename" in
+	*~osbtest*) refuse "manifest row '$filename' is a test build (~osbtest); a release never carries one, so it is never carried forward" ;;
+	esac
 	if [ "$build_arch" = all ]; then
-		log "  NOTE: upstream source '$source_name' has a build_arch 'all' row ($filename) — only the companion is ever Architecture: all; staging it into '$BUILD_ROOT/all/' verbatim"
+		log "  arch:all row of upstream source '$source_name' ($filename) -> '$BUILD_ROOT/all/'"
 	fi
 
 	tmp_asset="$STAGE_TMP/$filename"

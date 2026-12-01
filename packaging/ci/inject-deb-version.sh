@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # inject-deb-version.sh — inject one selected source's CeraLive rebuild version.
 #
-# Release suffixes are per-source counters: <upstream>-<rev>~ceralive.N. N is derived from
-# EVERY previous-manifest row for that source (both arches, runtime and aux), and is accepted
-# only when those rows are coherent. Entirely legacy rows (~ceraliveX.Y.Z), or an absent previous
-# manifest during the force-all bootstrap, initialize at .1. Non-tag builds keep the fixed
-# ~ceralive0.0.0~dev suffix.
+# Release suffixes are per-source counters, in the source's suffix mode (stack-sources.sh):
+#   below-upstream  <upstream>-<rev>~ceralive.N   (the four ModemManager-stack sources)
+#   above-stock     <debian-version>+ceralive.N   (network-manager, wpa: above the suite's own
+#                                                  revision, so stock -> ours is an upgrade)
+# N is derived from EVERY previous-manifest row for that source (both arches, runtime and aux),
+# and is accepted only when those rows are coherent. Entirely legacy rows (~ceraliveX.Y.Z, which
+# only below-upstream sources ever had), or an absent previous manifest during the force-all
+# bootstrap, initialize at .1. Non-tag builds keep a fixed dev suffix: ~ceralive0.0.0~dev, or
+# +ceralive.0~dev for an above-stock source (still above stock, below every release).
+#
+# TEST_BUILD=1 appends ~osbtest1 to whatever version results, for a source with a test-build
+# hook (<recipe>/test-build.sh); other sources are unchanged. The release scripts refuse any .deb
+# carrying that label.
 #
 # Usage:
 #   PREV_MANIFEST_FILE=release-manifest.txt \
@@ -31,11 +39,13 @@ refuse() {
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_ROOT="$(cd "$HERE/.." && pwd)"
 
-SOURCE_KEYS=(libqrtr-glib libmbim libqmi modemmanager)
-recipe_dir() { case "$1" in modemmanager) echo ModemManager ;; *) echo "$1" ;; esac; }
+# shellcheck source=./stack-sources.sh
+. "$HERE/stack-sources.sh"
+SOURCE_KEYS=("${STACK_SOURCES[@]}")
+recipe_dir() { stack_recipe_dir "$1"; }
 
 usage() {
-	echo "usage: inject-deb-version.sh --source <libqrtr-glib|libmbim|libqmi|modemmanager> <vX.Y.Z|X.Y.Z|--dev>"
+	echo "usage: inject-deb-version.sh --source <${SOURCE_KEYS[*]// /|}> <vX.Y.Z|X.Y.Z|--dev>"
 }
 
 SOURCE=""
@@ -75,12 +85,18 @@ done
 [ "$known" -eq 1 ] || die "unknown source '$SOURCE' (expected one of: ${SOURCE_KEYS[*]})"
 
 derive_release_suffix() { # <source>
-	local source_name="$1" manifest version kind="" counter="" next
-	local versions=()
+	local source_name="$1" manifest version kind="" counter="" next sep
+	local versions=() counter_re
+	sep="$(stack_suffix_sep "$source_name")"
+	if [ "$sep" = '+' ]; then
+		counter_re='\+ceralive\.([1-9][0-9]*)$'
+	else
+		counter_re='~ceralive\.([1-9][0-9]*)$'
+	fi
 
 	if [ -z "${PREV_MANIFEST_FILE:-}" ]; then
 		log "source '$source_name': no previous manifest supplied (force-all bootstrap); initializing counter at .1"
-		printf '%s\n' '~ceralive.1'
+		printf '%s\n' "${sep}ceralive.1"
 		return 0
 	fi
 
@@ -97,7 +113,10 @@ derive_release_suffix() { # <source>
 	fi
 
 	for version in "${versions[@]}"; do
-		if [[ "$version" =~ ~ceralive\.([1-9][0-9]*)$ ]]; then
+		if stack_is_test_build_version "$version"; then
+			refuse "source '$source_name' has a test-build version '$version' in previous manifest '$manifest'; a release never carries one"
+		fi
+		if [[ "$version" =~ ${counter_re} ]]; then
 			if [ "$kind" = legacy ]; then
 				refuse "source '$source_name' mixes counter and legacy suffixes across its previous-manifest rows (encountered '$version')"
 			fi
@@ -107,11 +126,13 @@ derive_release_suffix() { # <source>
 			elif [ "$counter" != "${BASH_REMATCH[1]}" ]; then
 				refuse "source '$source_name' has differing counters in its previous-manifest rows (.$counter vs .${BASH_REMATCH[1]}); refusing to risk a downgrade"
 			fi
-		elif [[ "$version" =~ ~ceralive[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		elif [ "$sep" = '~' ] && [[ "$version" =~ ~ceralive[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 			if [ "$kind" = counter ]; then
 				refuse "source '$source_name' mixes counter and legacy suffixes across its previous-manifest rows (encountered '$version')"
 			fi
 			kind=legacy
+		elif [ "$sep" = '+' ]; then
+			refuse "source '$source_name' has malformed previous-manifest version '$version'; expected terminal '+ceralive.[1-9][0-9]*' (above-stock suffix mode)"
 		else
 			refuse "source '$source_name' has malformed previous-manifest version '$version'; expected terminal '~ceralive.[1-9][0-9]*' or legacy '~ceraliveX.Y.Z'"
 		fi
@@ -125,11 +146,12 @@ derive_release_suffix() { # <source>
 
 	next=$((10#$counter + 1))
 	log "source '$source_name': all ${#versions[@]} previous-manifest row(s) agree on counter .$counter; next counter is .$next"
-	printf '~ceralive.%s\n' "$next"
+	printf '%sceralive.%s\n' "$sep" "$next"
 }
 
+SEP="$(stack_suffix_sep "$SOURCE")"
 if [ "$VERSION_ARG" = --dev ]; then
-	SUFFIX="~ceralive0.0.0~dev"
+	if [ "$SEP" = '+' ]; then SUFFIX="+ceralive.0~dev"; else SUFFIX="~ceralive0.0.0~dev"; fi
 else
 	# Reuse the tag guard so release invocation syntax is rejected identically everywhere. The
 	# tag no longer supplies the suffix: release provenance lives in the manifest, while the
@@ -144,16 +166,36 @@ else
 fi
 
 # Downstream rebuild of an already released source (fork-only). EXACT_SUFFIX replaces the
-# suffix derived above with an explicit '~ceralive.N+<name><M>' value: it keeps the released
-# counter N and appends a downstream label, so the result sorts above ~ceralive.N and below the
-# next upstream ~ceralive.N+1, and can never equal a version upstream publishes (upstream
-# never uses '+').
+# suffix derived above with an explicit '~ceralive.N+<name><M>' value (or '+ceralive.N+<name><M>'
+# for an above-stock source): it keeps the released counter N and appends a downstream label, so
+# the result sorts above ceralive.N and below the next ceralive.N+1, and can never equal a version
+# upstream publishes (upstream never appends a '+<name>' label).
 if [ -n "${EXACT_SUFFIX:-}" ]; then
-	[[ "$EXACT_SUFFIX" =~ ^~ceralive\.[1-9][0-9]*\+[a-z]+[1-9][0-9]*$ ]] ||
-		die "EXACT_SUFFIX='$EXACT_SUFFIX' must look like '~ceralive.N+name1'"
+	if [ "$SEP" = '+' ]; then
+		[[ "$EXACT_SUFFIX" =~ ^\+ceralive\.[1-9][0-9]*\+[a-z]+[1-9][0-9]*$ ]] ||
+			die "EXACT_SUFFIX='$EXACT_SUFFIX' must look like '+ceralive.N+name1' for above-stock source '$SOURCE'"
+	else
+		[[ "$EXACT_SUFFIX" =~ ^~ceralive\.[1-9][0-9]*\+[a-z]+[1-9][0-9]*$ ]] ||
+			die "EXACT_SUFFIX='$EXACT_SUFFIX' must look like '~ceralive.N+name1'"
+	fi
 	log "source '$SOURCE': EXACT_SUFFIX overrides the derived suffix '$SUFFIX'"
 	SUFFIX="$EXACT_SUFFIX"
 fi
+
+# Test build: test-only code is compiled in, so the version says so and sorts below the release
+# it was cut from. Only sources with a test-build hook have test-only code to switch on.
+case "${TEST_BUILD:-0}" in
+0 | "") ;;
+1)
+	if [ -r "$PKG_ROOT/$(recipe_dir "$SOURCE")/test-build.sh" ]; then
+		SUFFIX="${SUFFIX}~${STACK_TEST_LABEL}1"
+		log "source '$SOURCE': test build; version carries '~${STACK_TEST_LABEL}1'"
+	else
+		log "source '$SOURCE': test build requested, but the source has no test-build hook; version unchanged"
+	fi
+	;;
+*) die "TEST_BUILD='${TEST_BUILD}' must be 0 or 1" ;;
+esac
 
 DIR="$(recipe_dir "$SOURCE")"
 CHANGELOG="$PKG_ROOT/$DIR/debian/changelog"
@@ -162,7 +204,7 @@ command -v dpkg-parsechangelog >/dev/null 2>&1 || die "source '$SOURCE': dpkg-pa
 command -v dch >/dev/null 2>&1 || die "source '$SOURCE': dch is not installed"
 
 TOP="$(dpkg-parsechangelog -l "$CHANGELOG" -S Version)"
-BASE="${TOP%%~ceralive*}"
+BASE="$(stack_version_base "$TOP")"
 VERSION="${BASE}${SUFFIX}"
 log "source '$SOURCE': $TOP -> $VERSION"
 (cd "$PKG_ROOT/$DIR" && dch --force-bad-version --newversion "$VERSION" "CeraLive rebuild")

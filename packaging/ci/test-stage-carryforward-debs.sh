@@ -24,7 +24,8 @@
 #        shape  (b) flipped byte  (c) missing asset  (d) v1-shaped manifest  (e) unverdicted
 #        source  (f) companion never carried  (g) nothing to carry  (h) unchanged source with no
 #        rows  (i) stdin == --verdicts  (k) ambiguous asset name  (l/m) malformed verdict stream
-#        (n) idempotent re-run  (o) destination collision.
+#        (n) idempotent re-run  (o) destination collision  (p) above-stock `+` names, epochs and
+#        arch:all rows of an upstream source  (q) test-build rows refused.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -333,6 +334,63 @@ if grep -q 'must not be clobbered' "$BR_O/amd64/libmbim-glib4_1.34.0-1~ceralive1
 else
 	bad "the pre-existing file was overwritten"
 fi
+
+echo
+echo "== (p) above-stock sources: '+' names, epochs and network-manager's arch:all rows =="
+# A closure-version-3 manifest: network-manager (arch rows + arch:all rows) and wpa (an epoch
+# in the version column, none in the file name). The uploader maps both `~` and `+` to `.`.
+ASSETS_P="$ROOT/gh-assets-p"
+mkdir -p "$ASSETS_P"
+M_V3="$ROOT/release-manifest-v3.txt"
+cat >"$M_V3" <<'EOF'
+# CeraLive modem-stack release manifest (fixture)
+tag: v1.2.0
+version: 1.2.0
+closure_version: 3
+# columns: build_arch  package  source  version  role  filename  sha256
+EOF
+P_ROWS=(
+	"amd64|network-manager|network-manager|1.52.1-1+ceralive.2|runtime|network-manager_1.52.1-1+ceralive.2_amd64.deb"
+	"arm64|libnm0|network-manager|1.52.1-1+ceralive.2|runtime|libnm0_1.52.1-1+ceralive.2_arm64.deb"
+	"all|network-manager-l10n|network-manager|1.52.1-1+ceralive.2|runtime|network-manager-l10n_1.52.1-1+ceralive.2_all.deb"
+	"all|network-manager-dev|network-manager|1.52.1-1+ceralive.2|aux|network-manager-dev_1.52.1-1+ceralive.2_all.deb"
+	"amd64|wpasupplicant|wpa|2:2.10-24+ceralive.3|runtime|wpasupplicant_2.10-24+ceralive.3_amd64.deb"
+	"arm64|hostapd|wpa|2:2.10-24+ceralive.3|runtime|hostapd_2.10-24+ceralive.3_arm64.deb"
+)
+for spec in "${P_ROWS[@]}"; do
+	IFS='|' read -r f_arch f_pkg f_src f_ver f_role f_file <<<"$spec"
+	stored="${f_file//\~/.}"; stored="${stored//+/.}"
+	printf 'fixture payload for %s\n' "$f_file" >"$ASSETS_P/$stored"
+	printf '%s  %s  %s  %s  %s  %s  %s\n' "$f_arch" "$f_pkg" "$f_src" "$f_ver" "$f_role" "$f_file" \
+		"$(sha_of "$ASSETS_P/$stored")" >>"$M_V3"
+done
+printf 'fixture payload for %s\n' "$COMPANION_DEB" >"$ASSETS_P/$COMPANION_DEB"
+printf 'all  ceralive-modem-support  ceralive-modem-support  1.1.0  runtime  %s  %s\n' \
+	"$COMPANION_DEB" "$(sha_of "$ASSETS_P/$COMPANION_DEB")" >>"$M_V3"
+V_P="$ROOT/verdicts-p.txt"
+verdicts "$V_P" differential network-manager=unchanged wpa=unchanged
+if find "$ASSETS_P" -maxdepth 1 -name '*[~+]*' | grep -q .; then
+	bad "fixture: an asset kept a '~' or '+' in its stored name"
+else
+	ok "every above-stock asset is stored under its mangled '.' name"
+fi
+BR_P="$ROOT/build-p"
+stage "$M_V3" "$ASSETS_P" "$BR_P" "$V_P"; rc=$?
+assert_rc "$rc" 0 "exit 0"
+assert_file "$BR_P/amd64/network-manager_1.52.1-1+ceralive.2_amd64.deb" "a '+ceralive' row is staged under its canonical '+' name"
+assert_file "$BR_P/arm64/libnm0_1.52.1-1+ceralive.2_arm64.deb" "network-manager's arm64 row is staged"
+assert_file "$BR_P/all/network-manager-l10n_1.52.1-1+ceralive.2_all.deb" "network-manager's arch:all runtime row lands in build/all"
+assert_file "$BR_P/all/network-manager-dev_1.52.1-1+ceralive.2_all.deb" "network-manager's arch:all aux row lands in build/all"
+assert_file "$BR_P/amd64/wpasupplicant_2.10-24+ceralive.3_amd64.deb" "wpa's epoch-free file name is staged"
+assert_no_file "$BR_P/all/$COMPANION_DEB" "the companion's all row is still never carried"
+assert_eq "$(staged_count "$BR_P")" 6 "exactly the six upstream rows are staged"
+
+echo "== (q) a test-build row is never carried =="
+M_TEST="$ROOT/release-manifest-test.txt"
+sed 's/wpasupplicant_2.10-24+ceralive.3_amd64.deb/wpasupplicant_2.10-24+ceralive.3~osbtest1_amd64.deb/' "$M_V3" >"$M_TEST"
+stage "$M_TEST" "$ASSETS_P" "$ROOT/build-q" "$V_P"; rc=$?
+assert_nz "$rc" "a manifest row with '~osbtest' fails closed"
+assert_err "test build" "the failure says it is a test build"
 
 echo
 echo "passed: $pass   failed: $fail"

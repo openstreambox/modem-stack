@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# daemon-smoke.sh <amd64|arm64> — start the rebuilt ModemManager on a real system bus
-# and prove it is a working daemon, not just an installable file set.
+# daemon-smoke.sh <amd64|arm64> — start the rebuilt ModemManager, wpa_supplicant and
+# NetworkManager on a real system bus and prove they are working daemons, not just installable
+# file sets.
 #
 # Inside a throwaway `debian:$TARGET_SUITE` container (default trixie) it installs system
-# D-Bus + polkit + NetworkManager (trixie ships 1.52.1) and the A5.1 build output,
-# then:
-#   * starts a system dbus-daemon and the ModemManager daemon on it;
+# D-Bus + polkit + the suite's stock NetworkManager, then the build output over it (the rebuilt
+# network-manager and wpasupplicant replace stock as a plain upgrade), then:
+#   * starts a system dbus-daemon and the daemons on it;
 #   * `busctl introspect` the MM service at its root path -> the ObjectManager interface;
 #   * `mmcli --version` reports the PINNED ModemManager upstream version (read-pin.sh, never
 #     hardcoded — it tracks upstream-pins.yaml automatically across bumps);
 #   * the udev-rules + FCC-unlock dispatcher directories exist at their install paths;
-#   * the GIR typelib (gir1.2-modemmanager-1.0) and the Vala .vapi (libmm-glib-dev) are present.
+#   * the GIR typelib (gir1.2-modemmanager-1.0) and the Vala .vapi (libmm-glib-dev) are present;
+#   * network-manager and wpasupplicant are the rebuilt `+ceralive` versions on the pinned base;
+#   * wpa_supplicant (D-Bus control interface) owns fi.w1.wpa_supplicant1 and exports its root
+#     object, and `wpa_supplicant -v` reports the pinned upstream version;
+#   * NetworkManager owns org.freedesktop.NetworkManager and `nmcli --version` reports the
+#     pinned upstream version.
 #
-# There is no modem hardware in CI, so MM starts with zero modems — the root ObjectManager
-# is still exported, which is exactly what the smoke asserts. amd64 only by default
+# There is no modem or Wi-Fi hardware in CI, so the daemons start with zero devices — their root
+# objects are still exported, which is exactly what the smoke asserts. amd64 only by default
 # (apt-install + daemon start under arm64 QEMU is too slow for a runner; arm64 daemon smoke
 # is a bench/HIL item, see cli/ A6.1).
 #
@@ -33,6 +39,8 @@ if [ "${IN_CONTAINER:-0}" != "1" ]; then
 	HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 	PKG_ROOT="$(cd "$HERE/.." && pwd)"
 	BUILD_DIR="${BUILD_DIR:-$PKG_ROOT/build/$ARCH}"
+	# network-manager's Architecture: all binaries (built once, amd64 run).
+	ALL_DIR="${ALL_DIR:-$PKG_ROOT/build/all}"
 
 	TARGET_SUITE="${TARGET_SUITE:-trixie}"
 	SMOKE_IMAGE="${SMOKE_IMAGE:-debian:$TARGET_SUITE}"
@@ -40,6 +48,7 @@ if [ "${IN_CONTAINER:-0}" != "1" ]; then
 	command -v docker >/dev/null 2>&1 || { echo "smoke: docker not found" >&2; exit 2; }
 	ls "$BUILD_DIR"/*.deb >/dev/null 2>&1 || {
 		echo "smoke: no .deb in $BUILD_DIR — run ci/build-stack.sh $ARCH first" >&2; exit 2; }
+	[ -d "$ALL_DIR" ] || { echo "smoke: no arch:all dir $ALL_DIR — run ci/build-stack.sh amd64 first" >&2; exit 2; }
 
 	echo "======================================================================"
 	echo "daemon smoke   arch=$ARCH"
@@ -52,6 +61,7 @@ if [ "${IN_CONTAINER:-0}" != "1" ]; then
 		-e IN_CONTAINER=1 -e ARCH="$ARCH" \
 		-v "$PKG_ROOT":/pkg:ro \
 		-v "$BUILD_DIR":/debs:ro \
+		-v "$ALL_DIR":/debs-all:ro \
 		"$SMOKE_IMAGE" \
 		bash /pkg/ci/daemon-smoke.sh "$ARCH"
 
@@ -80,15 +90,18 @@ apt-get update -qq
 # modemmanager back in as a recommend.
 echo "-- installing system D-Bus + polkit + NetworkManager + tooling --"
 apt-get install -y -qq --no-install-recommends \
-	dbus systemd polkitd network-manager \
+	dbus systemd polkitd network-manager wpasupplicant \
 	dpkg-dev iproute2 udev ca-certificates >/tmp/base.log 2>&1 || { sed 's/^/    /' /tmp/base.log; echo "FAIL: base install"; exit 1; }
 
-NM_VER="$(dpkg-query -W -f='${Version}' network-manager 2>/dev/null || echo '?')"
-echo "-- NetworkManager installed: $NM_VER"
+NM_STOCK_VER="$(dpkg-query -W -f='${Version}' network-manager 2>/dev/null || echo '?')"
+WPA_STOCK_VER="$(dpkg-query -W -f='${Version}' wpasupplicant 2>/dev/null || echo '?')"
+echo "-- stock NetworkManager installed: $NM_STOCK_VER (wpasupplicant $WPA_STOCK_VER)"
 
 # Local repo of the built stack, pinned above the suite archive (coherent ceralive set wins).
+# network-manager's arch:all binaries come from /debs-all (the companion there is not needed).
 REPO=/tmp/localrepo
 rm -rf "$REPO"; mkdir -p "$REPO"; cp /debs/*.deb "$REPO/"
+for f in /debs-all/network-manager-*_all.deb; do [ -e "$f" ] && cp "$f" "$REPO/"; done
 ( cd "$REPO" && dpkg-scanpackages -m . /dev/null > Packages 2>/dev/null )
 echo "deb [trusted=yes] file:$REPO ./" > /etc/apt/sources.list.d/local-mm.list
 printf 'Package: *\nPin: origin ""\nPin-Priority: 1001\n' > /etc/apt/preferences.d/local-mm.pref
@@ -100,6 +113,15 @@ apt-get install -y -qq --allow-downgrades \
 	libqmi-glib5 libqmi-proxy libqmi-utils libqrtr-glib0 \
 	gir1.2-modemmanager-1.0 libmm-glib-dev >/tmp/mm.log 2>&1 || { sed 's/^/    /' /tmp/mm.log; echo "FAIL: MM install"; exit 1; }
 echo "-- modemmanager installed: $(dpkg-query -W -f='${Version}' modemmanager)"
+
+# The rebuilt network-manager and wpasupplicant replace stock as a plain upgrade: no
+# --allow-downgrades (their `+ceralive.N` suffix sorts above the suite revision they rebuild).
+echo "-- upgrading to the rebuilt network-manager + wpasupplicant (no --allow-downgrades) --"
+apt-get install -y -qq --no-install-recommends network-manager libnm0 wpasupplicant \
+	>/tmp/nm.log 2>&1 || { sed 's/^/    /' /tmp/nm.log; echo "FAIL: network-manager/wpasupplicant upgrade"; exit 1; }
+NM_VER="$(dpkg-query -W -f='${Version}' network-manager 2>/dev/null || echo '?')"
+WPA_VER="$(dpkg-query -W -f='${Version}' wpasupplicant 2>/dev/null || echo '?')"
+echo "-- network-manager installed: $NM_VER, wpasupplicant installed: $WPA_VER"
 
 fail=0
 ok()   { echo "  ok: $*"; }
@@ -197,12 +219,68 @@ else
 fi
 rm -rf "$VALA_DIR"
 
+# ---- ASSERTION 5: the rebuilt network-manager and wpasupplicant are installed --------------
+echo
+echo "==== rebuilt network-manager + wpasupplicant versions ===="
+# shellcheck source=stack-sources.sh
+. "$(dirname "${BASH_SOURCE[0]}")/stack-sources.sh"
+READ_PIN="$(dirname "${BASH_SOURCE[0]}")/read-pin.sh"
+NM_BASE="$(bash "$READ_PIN" network-manager --base-version)"
+WPA_BASE="$(bash "$READ_PIN" wpa --base-version)"
+case "$NM_VER" in "${NM_BASE}+ceralive"*) ok "network-manager $NM_STOCK_VER -> $NM_VER" ;; *) bad "network-manager is $NM_VER, expected ${NM_BASE}+ceralive*" ;; esac
+case "$WPA_VER" in "${WPA_BASE}+ceralive"*) ok "wpasupplicant $WPA_STOCK_VER -> $WPA_VER" ;; *) bad "wpasupplicant is $WPA_VER, expected ${WPA_BASE}+ceralive*" ;; esac
+
+# ---- ASSERTION 6: wpa_supplicant runs its D-Bus control interface ---------------------------
+echo
+echo "==== wpa_supplicant (D-Bus control interface) ===="
+WPA_UPSTREAM="$(bash "$READ_PIN" wpa upstream_tag)"   # hostap_2_10
+WPA_UPSTREAM="${WPA_UPSTREAM#hostap_}"; WPA_UPSTREAM="${WPA_UPSTREAM//_/.}"
+WPA_V="$(wpa_supplicant -v 2>&1 | head -1)"
+echo "    $WPA_V  (expecting pinned upstream $WPA_UPSTREAM)"
+case "$WPA_V" in *"v${WPA_UPSTREAM}"*) ok "wpa_supplicant reports v$WPA_UPSTREAM" ;; *) bad "wpa_supplicant version is not $WPA_UPSTREAM" ;; esac
+/usr/sbin/wpa_supplicant -u -s -O DIR=/run/wpa_supplicant,GROUP=netdev >/tmp/wpa-daemon.log 2>&1 &
+WPA_PID=$!
+owned=0
+for _ in $(seq 1 30); do
+	if busctl --system list 2>/dev/null | grep -q fi.w1.wpa_supplicant1; then owned=1; break; fi
+	kill -0 "$WPA_PID" 2>/dev/null || { echo "  wpa_supplicant exited early; log:"; sed 's/^/    /' /tmp/wpa-daemon.log; break; }
+	sleep 0.5
+done
+[ "$owned" -eq 1 ] && ok "wpa_supplicant owns fi.w1.wpa_supplicant1 (pid $WPA_PID)" || bad "wpa_supplicant never acquired its bus name"
+INTRO="$(busctl --system introspect fi.w1.wpa_supplicant1 /fi/w1/wpa_supplicant1 2>/tmp/wpa-introspect.err || true)"
+if echo "$INTRO" | grep -q 'fi.w1.wpa_supplicant1'; then ok "/fi/w1/wpa_supplicant1 exports fi.w1.wpa_supplicant1"; else sed 's/^/    /' /tmp/wpa-introspect.err; bad "wpa_supplicant root interface not found"; fi
+
+# ---- ASSERTION 7: NetworkManager starts and reports the pinned version ---------------------
+echo
+echo "==== NetworkManager daemon ===="
+NM_TAG="$(bash "$READ_PIN" network-manager upstream_tag)"
+NMCLI_V="$(nmcli --version 2>&1 | head -1)"
+echo "    $NMCLI_V  (expecting pinned upstream $NM_TAG)"
+echo "$NMCLI_V" | grep -qE "(^|[^0-9.])${NM_TAG//./\\.}([^0-9]|\$)" && ok "nmcli reports $NM_TAG" || bad "nmcli version is not $NM_TAG"
+mkdir -p /run/NetworkManager /var/lib/NetworkManager
+/usr/sbin/NetworkManager --no-daemon --log-level=INFO >/tmp/nm-daemon.log 2>&1 &
+NM_PID=$!
+owned=0
+for _ in $(seq 1 40); do
+	if busctl --system list 2>/dev/null | grep -q 'org.freedesktop.NetworkManager '; then owned=1; break; fi
+	kill -0 "$NM_PID" 2>/dev/null || { echo "  NetworkManager exited early; log:"; sed 's/^/    /' /tmp/nm-daemon.log; break; }
+	sleep 0.5
+done
+[ "$owned" -eq 1 ] && ok "NetworkManager owns org.freedesktop.NetworkManager (pid $NM_PID)" || { sed 's/^/    /' /tmp/nm-daemon.log | tail -40; bad "NetworkManager never acquired its bus name"; }
+if [ "$owned" -eq 1 ]; then
+	NM_RUN_V="$(busctl --system get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Version 2>/dev/null || true)"
+	echo "    D-Bus Version property: $NM_RUN_V"
+	case "$NM_RUN_V" in *"\"${NM_TAG}"*) ok "running NetworkManager reports $NM_TAG over D-Bus" ;; *) bad "running NetworkManager Version is '$NM_RUN_V', expected $NM_TAG" ;; esac
+fi
+
 # ---- teardown ----------------------------------------------------------------------------
 kill "$MM_PID" 2>/dev/null || true
+kill "${NM_PID:-}" 2>/dev/null || true
+kill "${WPA_PID:-}" 2>/dev/null || true
 
 echo
 if [ "$fail" -eq 0 ]; then
-	echo "IN-CONTAINER DAEMON SMOKE PASS [$ARCH]  (NetworkManager $NM_VER)"
+	echo "IN-CONTAINER DAEMON SMOKE PASS [$ARCH]  (NetworkManager $NM_VER, wpasupplicant $WPA_VER)"
 else
 	echo "IN-CONTAINER DAEMON SMOKE FAIL [$ARCH]" >&2
 	exit 1

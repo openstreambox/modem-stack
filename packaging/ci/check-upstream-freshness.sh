@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-# check-upstream-freshness.sh — is any pinned ModemManager-stack source behind a newer STABLE
-# release?
+# check-upstream-freshness.sh — is any pinned source behind a newer STABLE release (the
+# ModemManager stack) or a newer revision in the target suite (network-manager, wpa)?
 #
 # ISSUE-ONLY BY CONTRACT. This script reports. It never writes packaging/upstream-pins.yaml, it
 # never invokes dch/inject-deb-version.sh, and it never dispatches a build. Bumping a pin is a
 # separate, human-reviewed change that must re-run packaging/ci/verify-upstream-pins.sh (the
 # four-link provenance chain). Nothing here is a substitute for that.
 #
-# WHAT IT COMPARES
+# TWO MODES, per source (stack-sources.sh, `stack_freshness_mode`)
+#   tags   the ModemManager stack: newest stable upstream release + Debian packaging tag (below).
+#   suite  network-manager and wpa: these rebuild the target suite's OWN revision with a patch
+#          series (`<debian-version>+ceralive.N`), so what matters is not upstream's newest
+#          release but the newest revision the suite ships: trixie, trixie-security and
+#          trixie-updates. A newer revision there (a point release, or a `+deb13uN` security or
+#          stable update) sorts ABOVE our rebuild of the older one and replaces it on a device,
+#          so it is `behind (<suite> <version>)`, and the source must be rebuilt as
+#          `<that version>+ceralive.N`. Versions are compared with `dpkg --compare-versions`.
+#          The suite indexes are the Sources.xz files of each suite (FRESHNESS_SUITE_INDEXES).
+#
+# WHAT IT COMPARES (tags mode)
 #   For each source in upstream-pins.yaml it enumerates two remotes with `git ls-remote --tags`:
 #     upstream — the freedesktop release tags (`1.24.2`)
 #     salsa    — the Debian packaging tags (`debian/1.24.2-2`)
 #   and compares the newest STABLE member of each against the pinned `upstream_tag` / `salsa_tag`.
 #
-# THE STABLE FILTER IS THE WHOLE POINT — the four sources ship a DEVELOPMENT series on the same
+# THE STABLE FILTER IS THE WHOLE POINT (tags mode) — the four ModemManager-stack sources ship a DEVELOPMENT series on the same
 # tag namespace as their releases, so a naive "newest tag wins" is wrong roughly half the time.
 # ModemManager `1.25.95` is the live example: it is the unstable train toward 1.26.0, was
 # uploaded to Debian EXPERIMENTAL, and must never produce a "behind" verdict. Four explicit
@@ -47,8 +58,15 @@
 #   UPSTREAM_FRESHNESS_FIXTURE_DIR=<dir> (or --fixture-dir <dir>) replaces every `git ls-remote`
 #   with a read of `<dir>/<source>.<upstream|salsa>.tags`. The fixture holds verbatim
 #   `git ls-remote --tags --refs` output (`<sha>\trefs/tags/<tag>`), so the parse under test is
-#   the same parse the network path uses — only the transport is stubbed. A missing fixture file
-#   FAILS CLOSED rather than silently reaching the network.
+#   the same parse the network path uses — only the transport is stubbed. A suite-mode source
+#   reads `<dir>/<suite>.Sources` (an uncompressed Sources index, the same parse as the network
+#   path) for each suite instead of downloading it. A missing fixture file FAILS CLOSED rather
+#   than silently reaching the network.
+#
+# SUITE INDEXES (suite mode)
+#   FRESHNESS_SUITE_INDEXES  space-separated `<suite>=<Sources.xz URL>` list; the default is
+#                            trixie and trixie-updates from deb.debian.org and trixie-security
+#                            from security.debian.org.
 #
 # Usage:
 #   check-upstream-freshness.sh [--dry-run] [--issue-body PATH] [--fixture-dir DIR] [--source NAME]
@@ -89,7 +107,7 @@ done
 [ -x "$READ_PIN" ] || [ -r "$READ_PIN" ] || {
 	echo "check-upstream-freshness: shared pin reader not found at $READ_PIN" >&2; exit 2
 }
-for tool in awk sort git; do
+for tool in awk sort git dpkg; do
 	command -v "$tool" >/dev/null 2>&1 \
 		|| { echo "check-upstream-freshness: missing required tool '$tool'" >&2; exit 2; }
 done
@@ -140,14 +158,111 @@ ls_remote_tags() {
 	' | LC_ALL=C sort -u
 }
 
+# ---- suite indexes (suite mode) ---------------------------------------------------------------
+# shellcheck source=stack-sources.sh
+. "$HERE/stack-sources.sh"
+FRESHNESS_SUITE_INDEXES="${FRESHNESS_SUITE_INDEXES:-trixie=https://deb.debian.org/debian/dists/trixie/main/source/Sources.xz trixie-updates=https://deb.debian.org/debian/dists/trixie-updates/main/source/Sources.xz trixie-security=https://security.debian.org/debian-security/dists/trixie-security/main/source/Sources.xz}"
+SUITE_CACHE=""
+cleanup_suites() { [ -z "$SUITE_CACHE" ] || rm -rf "$SUITE_CACHE"; }
+trap cleanup_suites EXIT
+
+# <suite> <url> -> the uncompressed Sources index on stdout (fixture, cache, or download).
+suite_sources() {
+	local suite="$1" url="$2"
+	if [ -n "$FIXTURE_DIR" ]; then
+		local fixture="$FIXTURE_DIR/$suite.Sources"
+		[ -r "$fixture" ] || die "missing suite fixture '$fixture'"
+		cat "$fixture"
+		return 0
+	fi
+	[ -n "$SUITE_CACHE" ] || die "internal: suite cache directory not set"
+	local cached="$SUITE_CACHE/$suite.Sources"
+	if [ ! -r "$cached" ]; then
+		command -v curl >/dev/null 2>&1 || die "curl is required to read the $suite index"
+		command -v xz >/dev/null 2>&1 || die "xz is required to read the $suite index"
+		curl -fsSL --retry 3 --retry-delay 2 "$url" | xz -dc >"$cached" ||
+			die "cannot read the $suite index from $url"
+	fi
+	cat "$cached"
+}
+
+# <source-package> on stdin's Sources index -> every Version of that source, one per line.
+sources_versions() {
+	awk -v want="$1" '
+		/^Package: / { p = $2 }
+		/^Version: / { if (p == want) print $2 }
+		/^$/ { p = "" }
+	'
+}
+
 # ---- per-source result table -----------------------------------------------------------------
 declare -a RESULT_SOURCES=()
-declare -A R_STATE=() R_PIN_UP=() R_PIN_SALSA=() R_NEW_UP=() R_NEW_SALSA=()
+declare -A R_STATE=() R_PIN_UP=() R_PIN_SALSA=() R_NEW_UP=() R_NEW_SALSA=() R_SUITE_REBUILD=()
 BEHIND_COUNT=0
 AHEAD_COUNT=0
 
+# Suite mode: the newest revision of the source in the tracked suites vs the pinned revision.
+check_source_suite() {
+	local src="$1"
+	local pin_up pin_salsa pin_base package
+	pin_up="$(pin "$src" upstream_tag)"       || die "[$src] cannot read upstream_tag"
+	pin_salsa="$(pin "$src" salsa_tag)"       || die "[$src] cannot read salsa_tag"
+	pin_base="$(pin "$src" --base-version)"   || die "[$src] cannot read the pinned Debian version"
+	package="$src"   # the pin keys of the suite-tracked sources are their Debian source names
+
+	local entry suite url v versions best="" best_suite="" seen=0
+	# The cache directory is made here, in the main shell, so the reads below (which run in
+	# command substitutions) share it and the EXIT trap removes it.
+	if [ -z "$FIXTURE_DIR" ] && [ -z "$SUITE_CACHE" ]; then
+		SUITE_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/freshness-suites.XXXXXX")"
+	fi
+	for entry in $FRESHNESS_SUITE_INDEXES; do
+		suite="${entry%%=*}"
+		url="${entry#*=}"
+		# Not a process substitution: a failed index read must stop the script, not a subshell.
+		versions="$(suite_sources "$suite" "$url" | sources_versions "$package"; exit "${PIPESTATUS[0]}")" ||
+			exit 1
+		while IFS= read -r v; do
+			[ -n "$v" ] || continue
+			seen=1
+			note "     [$src] $suite ships $package $v"
+			if [ -z "$best" ] || dpkg --compare-versions "$v" gt "$best"; then
+				best="$v"
+				best_suite="$suite"
+			fi
+		done <<<"$versions"
+	done
+	[ "$seen" -eq 1 ] || die "[$src] no tracked suite ships source package '$package' — refusing to guess"
+
+	local state new_salsa_display
+	if dpkg --compare-versions "$best" gt "$pin_base"; then
+		state="behind"
+		new_salsa_display="$best_suite: $best"
+	else
+		state="current"
+		new_salsa_display="$best_suite: $best"
+	fi
+
+	RESULT_SOURCES+=("$src")
+	R_STATE["$src"]="$state"
+	R_PIN_UP["$src"]="$pin_up"
+	R_PIN_SALSA["$src"]="$pin_salsa"
+	R_NEW_UP["$src"]="(suite-tracked)"
+	R_NEW_SALSA["$src"]="$new_salsa_display"
+	R_SUITE_REBUILD["$src"]="$best+ceralive.N"
+
+	case "$state" in
+		behind) BEHIND_COUNT=$((BEHIND_COUNT + 1)); printf '%s: behind (%s %s)\n' "$src" "$best_suite" "$best" ;;
+		*)                                          printf '%s: current\n' "$src" ;;
+	esac
+}
+
 check_source() {
 	local src="$1"
+	if [ "$(stack_freshness_mode "$src")" = suite ]; then
+		check_source_suite "$src"
+		return
+	fi
 	local pin_up pin_salsa up_repo salsa_repo
 	pin_up="$(pin "$src" upstream_tag)"       || die "[$src] cannot read upstream_tag"
 	pin_salsa="$(pin "$src" salsa_tag)"       || die "[$src] cannot read salsa_tag"
@@ -240,7 +355,8 @@ render_issue_body() {
 	local src
 	cat <<-'EOF'
 		The scheduled upstream-freshness watch found a newer **stable** release for at least one
-		pinned ModemManager-stack source.
+		pinned source (a newer upstream release for the ModemManager stack, or a newer revision in
+		the target suite for network-manager and wpa).
 
 		| Source | Pinned upstream | Pinned packaging | Newest stable upstream | Newest stable packaging | State |
 		|---|---|---|---|---|---|
@@ -254,6 +370,11 @@ render_issue_body() {
 	printf '\n## Bumps available\n\n'
 	for src in "${RESULT_SOURCES[@]}"; do
 		[ "${R_STATE[$src]}" = behind ] || continue
+		if [ -n "${R_SUITE_REBUILD[$src]:-}" ]; then
+			printf -- '- **%s**: pinned `%s`; the suite now ships `%s`, which sorts above the current rebuild. Re-pin on that revision and rebuild it as `%s`.\n' \
+				"$src" "${R_PIN_SALSA[$src]}" "${R_NEW_SALSA[$src]}" "${R_SUITE_REBUILD[$src]}"
+			continue
+		fi
 		printf -- '- **%s**: `%s` (`%s`) -> `%s` (`%s`)\n' \
 			"$src" "${R_PIN_UP[$src]}" "${R_PIN_SALSA[$src]}" \
 			"${R_NEW_UP[$src]}" "${R_NEW_SALSA[$src]}"
@@ -279,7 +400,9 @@ render_issue_body() {
 		GNOME/freedesktop convention these four projects follow — ModemManager `1.25.95` is the
 		unstable train toward 1.26.0 and was uploaded to Debian *experimental*), and `.9x` snapshot
 		micro versions. Debian packaging tags whose revision carries a `~` (experimental/backports
-		uploads) are ignored for the same reason.
+		uploads) are ignored for the same reason. network-manager and wpa are suite-tracked: only
+		the revisions in trixie, trixie-security and trixie-updates count for them, so a newer
+		upstream release that the suite does not ship is not reported.
 
 		## What this issue is NOT
 

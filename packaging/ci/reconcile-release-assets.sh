@@ -12,8 +12,9 @@
 #      no less. A missing, extra, or corrupted deb FAILS CLOSED naming it.
 #
 #   2. SANITIZED STAGING. GitHub Release asset upload historically rewrites `~` -> `.` in an
-#      asset name. We NEVER rely on that mapping: every asset is staged as a FLAT copy under its
-#      OWN sanitized basename (`~` -> `.`), computed here. Two distinct sources that sanitize to
+#      asset name, and does the same to other characters outside [A-Za-z0-9._-] such as the `+`
+#      of an above-stock `+ceralive.N` version. We NEVER rely on that mapping: every asset is
+#      staged as a FLAT copy under its OWN sanitized basename (`~` and `+` -> `.`), computed here. Two distinct sources that sanitize to
 #      the SAME name are a hard COLLISION -> FAIL CLOSED (they would otherwise silently overwrite).
 #
 #   3. IMMUTABLE RECONCILE. The release is created if absent. Then, for each staged asset:
@@ -24,6 +25,9 @@
 #                                       we NEVER overwrite one).
 #      Overwriting a published asset is structurally impossible here — there is no overwrite flag
 #      used anywhere in this script, by design.
+#
+#   TEST BUILDS. A deb carrying `~osbtest` (TEST_BUILD=1 build-stack.sh) has test-only code
+#      compiled in; finding one FAILS CLOSED before anything is staged or uploaded.
 #
 #   4. FINAL VERIFY. The live asset set (names + count) must EQUAL the staged set. Anything else
 #      FAILS CLOSED.
@@ -109,6 +113,20 @@ for f in "${ALL_FILES[@]}"; do
 done
 [ "${#deb_files[@]}" -gt 0 ] || { echo "reconcile: no *.deb files in $ASSETS_DIR" >&2; exit 2; }
 
+# A test build never reaches a release, whatever the manifest says.
+for f in "${deb_files[@]}"; do
+	case "$f" in
+	*~osbtest*)
+		echo "reconcile: FAIL CLOSED — '$f' is a test build (~osbtest); test builds are never released" >&2
+		exit 3
+		;;
+	esac
+done
+if grep -q '~osbtest' "$MANIFEST"; then
+	echo "reconcile: FAIL CLOSED — $MANIFEST_NAME names a test-build (~osbtest) version" >&2
+	exit 3
+fi
+
 # ---- 1. manifest-completeness: assets-dir debs == manifest debs, sha256-exact --------------
 # Each manifest deb row carries a `<name>.deb` token and a 64-hex sha256 token (column order is
 # not assumed). Emit "<filename>\t<sha256>" per deb row.
@@ -166,7 +184,7 @@ done
 [ "$fail" -eq 0 ] || exit 3
 echo "reconcile: manifest-complete — ${#deb_files[@]} deb(s) present, sha256-exact vs $MANIFEST_NAME"
 
-# ---- 2. sanitized staging (~ -> .) + collision detection -----------------------------------
+# ---- 2. sanitized staging (~ and + -> .) + collision detection -----------------------------
 STAGE_DIR="$(mktemp -d)"
 DL_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR" "$DL_DIR"' EXIT
@@ -175,6 +193,7 @@ declare -A STAGED_FROM=()
 staged_names=()
 for src in "${ALL_FILES[@]}"; do
 	target="${src//\~/.}"
+	target="${target//+/.}"
 	if [ -n "${STAGED_FROM[$target]:-}" ]; then
 		echo "reconcile: FAIL CLOSED — sanitized-name collision '$target' from both '${STAGED_FROM[$target]}' and '$src'" >&2
 		exit 3

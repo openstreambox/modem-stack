@@ -6,9 +6,9 @@
 # packaging/build/all/, and never per-arch — a per-arch build would produce two byte-different
 # files claiming the same package/version key and break the publisher's immutable-key rule.
 #
-# It shares NOTHING with the four upstream sources' build: those are byte-faithful, zero-patch
-# rebuilds (packaging/README.md, POLICY.md) and this package exists precisely so they never
-# have to absorb a CeraLive-specific asset.
+# It shares NOTHING with the upstream sources' build: those are rebuilds of pinned Debian
+# packaging whose only source changes are the patch series POLICY.md records, and this package
+# exists precisely so they never have to absorb a CeraLive-specific asset.
 #
 # USAGE  build-companion.sh [--native]
 #   default: builds inside a `debian:$TARGET_SUITE` container (matches the upstream lane).
@@ -50,7 +50,7 @@ build_here() {
   local work="$1" version="$2"
   cd "$work"
   # Rewrite the changelog top entry in the WORK COPY only; the committed changelog stays
-  # pristine, exactly as inject-deb-version.sh does for the four upstream sources.
+  # pristine, exactly as inject-deb-version.sh does for the upstream sources.
   DEBEMAIL="dev@ceralive.tv" DEBFULLNAME="CeraLive" \
     dch --force-bad-version --newversion "$version" --distribution stable --force-distribution \
         "CeraLive modem-stack release $version."
