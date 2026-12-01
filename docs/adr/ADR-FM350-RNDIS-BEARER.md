@@ -266,10 +266,14 @@ Why the plugin does it, and how:
   2 s apart, still inside the same locked operation, so nothing else can interleave. With
   5 s per command the lock is held for at most 27 s, so a disable queued behind it finishes
   within mmcli's default 30 s. If `+CFUN?` still doesn't read 1, the plugin publishes the
-  power state it observed (low on `+CFUN: 4`, off on 0, unknown when it couldn't read it) and stops;
-  the next enable, or a power-on request, then sends `+CFUN=1` even if its own state read
-  fails. There's no retry loop of its own: one running outside the lock could undo a later
-  disable or power-down. On the bench `+CFUN=1` always succeeded at the first try. There is
+  power state it observed (low on `+CFUN: 4`, off on 0, unknown when it couldn't read it) and
+  stops. The modem then stays without radio until it is disabled and enabled again (an
+  enabled modem ignores Enable and refuses SetPowerState) or the module restarts: the same
+  end state as without the patch, no data, and only after two failed `+CFUN=1` in a row.
+  There's no retry loop of its own: one running outside the lock could undo a later disable
+  or power-down. On the bench `+CFUN=1` always succeeded at the first try, and the whole
+  cycle (`+CFUN=4`, `+CFUN=1`, `+CFUN?`) answered within the same second in the
+  ModemManager log, 3 of 3, well inside the 5 s per command. There is
   no re-probe, which could race an inhibition. Everything stops once the modem is being
   removed (its cancellable) or disposed, and the lock is always released. Each step is
   logged at message level.
