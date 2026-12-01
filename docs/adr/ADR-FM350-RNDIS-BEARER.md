@@ -194,6 +194,110 @@ newly parsed line carries an unpadded 10 to 13. There is
 no hardware confirmation yet. Until a build with `0004` runs on a box, the field fallback stays
 the `--3gpp-register-home` nudge above.
 
+### 2.5 Follow-up: activation of the attach context refused with CME 5847 (2026-11-30)
+
+On some starts the module registers and attaches, but every `+CGACT=1,0` the bearer sends
+is refused with `+CME ERROR: 5847` (ModemManager logs "Unknown mobile equipment error:
+5847"). Nothing in ModemManager or NetworkManager breaks the loop: the state lasts for
+minutes, or until the module restarts. Bench measurements on one unit (firmware
+`81600.0000.00.29.22.19`, USB mode 41, plugin with patches `0001`–`0004`):
+
+- **After a USB re-enumeration without a module restart** (a hub port cycle), 4 of 4
+  starts got stuck. The module keeps the attach context of its previous session, and the
+  bearer re-activates it on cid 0. `+CGATT=0`/`+CGATT=1` didn't clear it (1 of 1), nor did
+  a ModemManager disconnect and reconnect.
+- **On one network the attach landed on the IMS APN** after every module start (11 of 11
+  that day; `+CGCONTRDP: 0,…,"ims.mnc…"`), most likely because the attach went out with an
+  empty or stale APN in cid 0, and every activation of cid 0 for the internet APN was
+  refused. The same unit on two other networks connected by itself after 55 of 56 and 28 of
+  28 module starts (the one miss was an unrelated module self-reset).
+- **A radio off/on clears both:** `+CFUN=4` followed by `+CFUN=1` on the module's AT port,
+  with ModemManager running. In a strict trial (fresh start, 5847 confirmed, then the cycle)
+  it cleared 3 of 3 re-enumeration cases, with data about 50 s after the cycle. In the IMS
+  case it cleared 9 of 9 (one connect attempt first, so the attempt defines cid 0 with
+  the profile's APN, then the cycle; the attach then moved to the internet APN). A later
+  session on the IMS network needed the cycle after 3 of 4 starts. The FCC unlock state
+  survives the cycle (`AT+GTFCCEFFSTATUS?` stays `2,1`). A module restart (`+CFUN=15`)
+  doesn't help in the IMS case, because the next attach is the same.
+- **What the stuck state looks like, read with the modem inhibited:** `+CGDCONT: 0,"IP","<internet
+  APN>"` (the failed attempt wrote it), but `+CGCONTRDP=0` still reports the IMS APN for the
+  live context, and `+CGACT?` lists nothing. ModemManager had read cid 0 with an empty APN when
+  the module started. `+CGACT=0,0` is refused (`+CME ERROR: 54015`), so the attach context
+  can't be released host-side, and an inhibit with a re-probe doesn't clear it either. On one
+  start these three were tried in that order, and only the radio cycle cleared it; the modem
+  was connected 6 s later.
+
+What 5847 means isn't documented. The reading that fits every case: the module won't
+activate its attach context for the host while that context is held from an attach the
+host didn't set up (a stale host session, or an attach made with a different APN). A
+re-attach with the context as the failed attempt left it defined removes the conflict.
+
+Why the plugin does it, and how:
+
+- ModemManager's own operations can't cycle the radio on this plugin. The generic modem
+  has no radio-off step (`modem_power_down`), and the plugin adds none. So, reading the
+  1.24.2 source, `mmcli --disable`/`--enable` never sends `+CFUN=4`, and
+  `--3gpp-set-initial-eps-bearer-settings` stops at its power-down step. On the bench a
+  disable/enable cleared the state once, right after the profile's APN had been changed,
+  and didn't on two other starts; a power-state low/on was refused (low) and didn't help. A host-side tool
+  would have to inhibit the modem to reach the AT port, which drops and re-probes it, and
+  that comes close to the re-enumeration that causes the state.
+- The radio can't go off during the failing attempt: when registration drops while a
+  bearer is connecting, ModemManager force-disconnects it. So the attempt fails as before
+  (the caller sees the same 5847), and 2 s later the modem takes its operation lock and
+  sends `+CFUN=4`, then `+CFUN=1`; `+CFUN?` must then read 1. Both are raw commands:
+  ModemManager's power-up for this plugin is the same plain `+CFUN=1`, but it trusts its
+  cached "on" when its own state read fails, and the raw radio-off never changed that
+  cache. The next connection attempt then
+  meets a fresh attach.
+- Bounds: only for a refusal of the modem's attach (initial EPS) context; never while a
+  bearer of the modem is connected, and not while one is still connecting (it waits up to
+  20 s, also when it finds one only once the lock is held, then gives up until the next
+  refusal); only on a modem that is enabled, valid and registered (a disable resets the
+  registration, so a cycle still queued then does nothing); one
+  cycle at a time; at most two cycles, 600 s apart, between successful activations. The
+  count starts again with each new modem object (a module start or a re-enumeration).
+- Ordering: the operation lock makes enable, disable, inhibition and removal wait for the
+  cycle or abort it while it is queued, and the state is checked again once the lock is
+  held. A successful activation before the radio goes off cancels the cycle. Connection
+  attempts don't take the lock; one that starts during the cycle is cut off by the
+  registration loss, as it would be by any radio change.
+- Turning the radio back on: `+CFUN=1` is sent even if `+CFUN=4` failed, and is tried twice,
+  2 s apart, still inside the same locked operation, so nothing else can interleave. With
+  5 s per command the lock is held for at most 27 s, so a disable queued behind it finishes
+  within mmcli's default 30 s. If `+CFUN?` still doesn't read 1, the plugin publishes the
+  power state it observed (low on `+CFUN: 4`, off on 0, unknown when it couldn't read it) and
+  stops. The modem then stays without radio until it is disabled and enabled again (an
+  enabled modem ignores Enable and refuses SetPowerState) or the module restarts: the same
+  end state as without the patch, no data, and only after two failed `+CFUN=1` in a row.
+  There's no retry loop of its own: one running outside the lock could undo a later disable
+  or power-down. On the bench `+CFUN=1` always succeeded at the first try, and the whole
+  cycle (`+CFUN=4`, `+CFUN=1`, `+CFUN?`) answered within the same second in the
+  ModemManager log, 3 of 3, well inside the 5 s per command. There is
+  no re-probe, which could race an inhibition. Everything stops once the modem is being
+  removed (its cancellable) or disposed, and the lock is always released. Each step is
+  logged at message level.
+- FCC lock: the radio-on is a plain `+CFUN=1`, as ModemManager's own power-up is for this
+  plugin; the FCC unlock path isn't involved. On the bench unit the unlock state survived the
+  cycle. The units this targets run with the FCC lock mode off (`AT+GTFCCLOCKMODE?` reads 0);
+  on a unit with the lock active and unlocked per start, the cycle relies on that measured
+  retention.
+- Known limit: a user's `mmcli --disable` queued behind the cycle waits for it (at most
+  27 s, more if a network scan already holds the AT port), so mmcli's own 30 s client
+  timeout can expire first. ModemManager still completes the disable. A scan alone has the
+  same effect today.
+- A modem in this state has no connected bearer, so the cycle drops no traffic.
+
+Tests in `src/plugins/fm350gl/tests/` cover recognising the refusal from a module reply
+(through ModemManager's serial parser, against neighbouring codes, a named code and other
+error domains) and the decision: attach context only, never with a connected bearer, one
+at a time, the cooldown (including a clock that went backwards) and the cap.
+`test-fm350-patch-contract.sh` guards the series entry, the bearer hook, the bounds and
+that the cycle is `+CFUN=4`/`+CFUN=1`, never a module restart.
+
+Not measured yet: a build with this patch on hardware; firmware `29.18.01`; refusals on US
+networks with a correct APN, where 5847 has also been seen.
+
 ---
 
 ## 3. Upstream 1.24 does not cover this device (POLICY §1.1 — "why a rebuild cannot")

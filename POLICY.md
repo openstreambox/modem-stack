@@ -47,12 +47,24 @@ requirement 3 is an independent review of the change, with the fork owner's merg
 release line as the sign-off. Until that merge the patch is not carried. It is retired when
 upstream ModemManager accepts two-digit AcT values in these patterns.
 
+**Fork release-line waiver, attach-context radio cycle, 2026-11-30.** The openstreambox
+release line also carries `0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch`.
+When the FM350-GL refuses activation of its attach context with `+CME ERROR: 5847`, the
+plugin cycles the radio once (`+CFUN=4`, `+CFUN=1`), within the bounds in the ADR. Without
+the patch, such a modem stays registered without data until it restarts. It is a third,
+separate waiver of §1, held by the openstreambox fork and limited to its release line, on
+the same terms as the `0004` waiver. Requirement 1 is the rationale in the ADR, section 2.5.
+Requirement 2 is **not met** (not offered upstream yet; the patch records `Forwarded: no`).
+Requirement 3 is an independent review, with the fork owner's merge into the release line
+as the sign-off. It is retired when upstream ModemManager or the module firmware handles
+the refusal.
+
 ## 2. Upstream-contribution-first
 
 For anything that is genuinely a modem-support improvement — udev rules, ModemManager
 plugins, device quirks, port-type hints — **the contribution goes upstream first**, except
-for the dated FM350-GL owner exception and the openstreambox release-line waiver for patch
-`0004`, both recorded in §1.
+for the dated FM350-GL owner exception and the openstreambox release-line waivers for patches
+`0004` and `0005`, all recorded in §1.
 
 - New device support, mode-switch quirks, and plugin changes are proposed to upstream
   ModemManager / the Debian packaging, not accreted as local carry.
