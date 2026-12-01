@@ -136,15 +136,34 @@ printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_later_tries++;
 # radio back to low first, publishes low and always completes the disable.
 printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_in_later = TRUE;' ||
 	fail 'FM350 later radio-on try no longer marks itself as a later try'
-grep -A1 -F '+        if (self->reattach_in_later)' "$RESTART_PATCH" |
-	grep -Fq '+            self->reattach_try_turned_on = TRUE;' ||
-	fail 'FM350 later radio-on try no longer marks a radio it turned on'
-grep -B3 -F '+        mm_obj_msg (self, "radio already back on (later try %u of %u not needed)",' "$RESTART_PATCH" |
-	grep -Fq 'state == 1) {' ||
-	fail 'FM350 later radio-on try no longer reads +CFUN? first, so it can mark a radio it did not turn on'
+# The mark: set only for a try that read +CFUN: 4 first, saw no registration or activation, and
+# before the unlock (an operation queued behind the try runs inside it).
+grep -A2 -F '+        if (self->reattach_in_later && self->reattach_try_from_low && !self->reattach_cancelled)' "$RESTART_PATCH" |
+	sed -n '2,3p' | tr -d '\n' | grep -Fq '+            self->reattach_try_turned_on = TRUE;         reattach_finish (self);' ||
+	fail 'FM350 later radio-on try no longer marks, before its unlock, a radio it turned on from low'
+printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_try_from_low = FALSE;' ||
+	fail 'FM350 later radio-on try no longer starts without a confirmed low'
+printf '%s\n' "$later_lock_ready" | grep -Fq '+                              (GAsyncReadyCallback) later_cfun_ready,' ||
+	fail 'FM350 later radio-on try no longer reads +CFUN? before its +CFUN=1'
+later_cfun_ready=$(awk '/^\+later_cfun_ready \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$later_cfun_ready" | grep -A5 -F '+    if (state == 1) {' | tr -d '\n' |
+	grep -Fq '+        reattach_finish (self);+        return;' ||
+	fail 'FM350 later radio-on try no longer stops when the radio already reads on'
+printf '%s\n' "$later_cfun_ready" | grep -Fq '+    self->reattach_try_from_low = (state == 4);' ||
+	fail 'FM350 later radio-on try no longer requires +CFUN: 4 before it can mark the radio'
+grep -B2 -F '+    self->reattach_in_later = FALSE;' "$RESTART_PATCH" | grep -Fq 'reattach_finish (MMBroadbandModemFm350gl *self)' ||
+	fail 'FM350 cycle end no longer clears the later-try state, so a normal cycle could mark the radio'
+grep -Fq '+    gssize operation_id = self->reattach_operation_id;' "$RESTART_PATCH" &&
+	grep -A1 -F '         self->reattach_operation_id = -1;' "$RESTART_PATCH" |
+	grep -Fq '+        mm_base_modem_operation_unlock (MM_BASE_MODEM (self), operation_id);' ||
+	fail 'FM350 plugin no longer clears its lock id before it hands the lock back'
 registration_changed=$(awk '/^\+registration_changed \(/,/^\+}/' "$RESTART_PATCH")
-printf '%s\n' "$registration_changed" | grep -Fq '+        self->reattach_try_turned_on = FALSE;' ||
-	fail 'FM350 registration no longer clears the radio-on mark'
+for want in '    if (!registered (self))' '    self->reattach_try_from_low = FALSE;' '    self->reattach_try_turned_on = FALSE;'; do
+	printf '%s\n' "$registration_changed" | grep -Fxq "+$want" ||
+		fail "FM350 registration no longer clears the radio-on mark: $want"
+done
+grep -Fxq '+    return mm_modem_3gpp_registration_state_is_registered (registration);' "$RESTART_PATCH" ||
+	fail 'FM350 registration check no longer reads the 3GPP registration'
 grep -Fq '+    g_signal_connect (self, "notify::" MM_IFACE_MODEM_3GPP_REGISTRATION_STATE,' "$RESTART_PATCH" ||
 	fail 'FM350 plugin no longer watches the registration for the radio-on mark'
 grep -A1 -F '+    self->reattach_later_tries = 0;' "$RESTART_PATCH" |
@@ -155,16 +174,21 @@ grep -A1 -F '         self->reattach_deferrals = 0;' "$RESTART_PATCH" |
 	fail 'FM350 radio-on mark is no longer cleared when a new cycle starts'
 printf '%s\n' "$modem_disable" | grep -Fq '+    if (!fm350->reattach_try_turned_on || registered (fm350)) {' ||
 	fail 'FM350 disable no longer restores low only for a radio-on mark on an unregistered modem'
+[ "$(printf '%s\n' "$modem_disable" | grep -Fc 'fm350->reattach_try_turned_on = FALSE;')" -eq 2 ] ||
+	fail 'FM350 disable no longer clears the radio-on mark on both paths'
 printf '%s\n' "$modem_disable" | grep -Fq '+                              "+CFUN=4",' ||
 	fail 'FM350 disable after a try no longer puts the radio back to low power'
 [ "$(grep -c -F '"+CFUN=4",' "$RESTART_PATCH")" -eq 1 ] ||
 	fail 'FM350 later radio-on patch sends +CFUN=4 outside the restore for a disable'
 low_ready=$(awk '/^\+disable_after_radio_low_ready \(/,/^\+}/' "$RESTART_PATCH")
-printf '%s\n' "$low_ready" | grep -Fq '+        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), MM_MODEM_POWER_STATE_LOW);' ||
-	fail 'FM350 disable after a try no longer publishes low power'
-printf '%s\n' "$low_ready" | grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);' ||
+check_ready=$(awk '/^\+disable_after_radio_check_ready \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$low_ready" | grep -Fq '+                              (GAsyncReadyCallback) disable_after_radio_check_ready,' ||
+	fail 'FM350 disable after a try no longer reads the radio back after +CFUN=4'
+printf '%s\n' "$check_ready" | grep -Fq '+        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), mm_fm350gl_power_state_from_cfun (state));' ||
+	fail 'FM350 disable after a try no longer publishes the radio state it read'
+printf '%s\n' "$check_ready" | grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);' ||
 	fail 'FM350 disable after a try no longer completes the disable'
-if printf '%s\n' "$low_ready" | grep -Eq '^\+.*[^_[:alnum:]]return[^_[:alnum:]]'; then
+if printf '%s\n%s\n' "$low_ready" "$check_ready" | grep -Eq '^\+.*[^_[:alnum:]]return[^_[:alnum:]]'; then
 	fail 'FM350 disable after a try can return without completing the disable'
 fi
 # The cycle's lock is released before the wait (27 s bound), and each try takes it again.

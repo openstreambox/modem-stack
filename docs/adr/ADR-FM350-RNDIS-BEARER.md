@@ -325,9 +325,11 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
 - After the last try the modem stays enabled without radio until a disable and enable or a
   module restart, the end state of `0005`.
 - A try that turned the radio on leaves a mark until the module registers, a context is
-  activated or a new cycle starts. A disable before then (also one that waited behind the
-  try, or behind other operations queued after it) first puts the radio back to low power
-  with a raw `+CFUN=4` and publishes low. Without the try the radio would have stayed off, so
+  activated or a new cycle starts. It counts as turning the radio on only if its first
+  `+CFUN?` read 4 and no registration or activation came while it ran. A disable before then
+  (also one that waited behind the try, or behind other operations queued after it) first
+  puts the radio back to low power with a raw `+CFUN=4`, reads `+CFUN?` and publishes what
+  it reads; the disable then always goes ahead. Without the try the radio would have stayed off, so
   NetworkManager's WWAN-off (disable, then low power) ends as it would have: the low-power
   request reads `+CFUN: 4` and succeeds. Once the module has registered, the radio is in use
   as on any modem and a disable leaves it as it is; the disable checks the registration
@@ -380,9 +382,12 @@ count, the lock released between tries, the check under the lock before each try
 default lock priority, that the plugin issues no disable or enable of its own, the disable
 tracking (set, reset before the unlock, read, the waiting try dropped, and the parent
 disable still called), the restore to low for a disable before the module registered after
-a try (the mark set by the try, cleared by registration, activation and a new cycle, the
-low published, the disable always completed), the `+CFUN?` read before each try, and the
-end of the tries on an activation. Not measured yet: the later tries on a real
+a try (the mark set only from a confirmed low and before the unlock, cleared by
+registration, activation, a new cycle and the disable, the readback published, the disable
+always completed), the `+CFUN?` read before each try and its use, and the end of the tries
+on an activation. The plugin clears its own lock id before it hands the lock back, so an
+operation that runs inside that handoff (a disable queued behind the cycle) sees the lock
+as released and drops the waiting try at once. Not measured yet: the later tries on a real
 FM350-GL, which need a fault-injected `+CFUN=1` on the bench.
 
 ---
