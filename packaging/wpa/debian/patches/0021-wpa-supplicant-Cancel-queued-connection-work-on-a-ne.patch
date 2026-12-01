@@ -1,0 +1,445 @@
+Description: wpa_supplicant: Cancel queued connection work on a network BSSID write
+ A run-time write of a network's bssid parameter through SET_NETWORK, the
+ BSSID control interface command, or the D-Bus network Properties setter
+ did not affect connection work that had already been queued. A ROAM
+ request queued behind other radio work, or an attempt selected under the
+ previous value, still started after the caller had asked for a different
+ BSS, and there was no way to cancel it short of a disconnection.
+ .
+ Treat such a write as the caller's new intent for the network. Connection
+ work for the network that has not yet been started is removed when
+ - it is an explicit roam request (on any write, even of the same value;
+   the roam request handling marks such work in a following change),
+ - the written value excludes the BSS of the work (any write; only work
+   that overrode the configured BSSID, such as an explicit roam, can be
+   in this state), or
+ - the value changed and the work was queued under the previous value
+   (network selection, a fast reconnect, retries).
+ Work whose BSS entry has already been removed is never considered
+ excluded; it is dropped when it would start, as before. BSS transition
+ management selects its target through network selection and is not
+ changed by this; neither is the deferred connection after a BTM response.
+ .
+ The work records the bssid parameter it was queued under. The removal
+ uses radio_remove_pending_connect(), backported from the development
+ branch where it removes the connection work of a removed network, with a
+ filter added. The deinit callbacks of the removed work already clear
+ roam_in_progress and bss_trans_mgmt_in_progress; roam_start is cleared
+ here since it belongs to the removed attempt and would otherwise be
+ reported as a roam time at the next completed connection. reassociate is
+ left alone since other requests own it.
+ .
+ The D-Bus setter applies dictionary entries one at a time, so a bssid
+ entry may already have been applied when a later entry fails. The setter
+ now gets that information from set_network_properties() and handles the
+ write also in that case. AddNetwork and the P2P persistent group paths
+ create or fill networks without queued work and do not use this.
+ .
+ Configuration file loading is not affected.
+ .
+ Add a CONFIG_TESTING_OPTIONS control interface parameter, SET
+ hold_connect_work <0/1>, that keeps connection radio work from being
+ started.
+ .
+ This patch includes a backport of radio_remove_pending_connect()
+ from the hostap development branch, extended with the filter
+ described above. 2.10 does not have that function.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: Cancel queued connection work on a network BSSID write" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/ctrl_iface.c                 |  16 ++++
+ wpa_supplicant/dbus/dbus_new_handlers.c     |  27 +++++-
+ wpa_supplicant/dbus/dbus_new_handlers.h     |   2 +-
+ wpa_supplicant/dbus/dbus_new_handlers_p2p.c |   5 +-
+ wpa_supplicant/sme.c                        |   1 +
+ wpa_supplicant/wpa_supplicant.c             | 123 ++++++++++++++++++++++++++++
+ wpa_supplicant/wpa_supplicant.conf          |   6 ++
+ wpa_supplicant/wpa_supplicant_i.h           |   9 ++
+ 8 files changed, 183 insertions(+), 6 deletions(-)
+
+diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
+index bcd67fc..25d597a 100644
+--- a/wpa_supplicant/ctrl_iface.c
++++ b/wpa_supplicant/ctrl_iface.c
+@@ -744,6 +744,10 @@ static int wpa_supplicant_ctrl_iface_set(struct wpa_supplicant *wpa_s,
+ 		wpa_s->p2p_go_csa_on_inv = !!atoi(value);
+ 	} else if (os_strcasecmp(cmd, "ignore_auth_resp") == 0) {
+ 		wpa_s->ignore_auth_resp = !!atoi(value);
++	} else if (os_strcasecmp(cmd, "hold_connect_work") == 0) {
++		wpa_s->hold_connect_work = !!atoi(value);
++		if (!wpa_s->hold_connect_work)
++			radio_work_check_next(wpa_s);
+ 	} else if (os_strcasecmp(cmd, "ignore_assoc_disallow") == 0) {
+ 		wpa_s->ignore_assoc_disallow = !!atoi(value);
+ 		wpa_drv_ignore_assoc_disallow(wpa_s,
+@@ -2547,6 +2551,7 @@ static int wpa_supplicant_ctrl_iface_bssid(struct wpa_supplicant *wpa_s,
+ 	int id;
+ 	struct wpa_ssid *ssid;
+ 	u8 bssid[ETH_ALEN];
++	bool changed;
+ 
+ 	/* cmd: "<network id> <BSSID>" */
+ 	pos = os_strchr(cmd, ' ');
+@@ -2567,8 +2572,12 @@ static int wpa_supplicant_ctrl_iface_bssid(struct wpa_supplicant *wpa_s,
+ 		return -1;
+ 	}
+ 
++	changed = ssid->bssid_set != !is_zero_ether_addr(bssid) ||
++		(ssid->bssid_set &&
++		 os_memcmp(ssid->bssid, bssid, ETH_ALEN) != 0);
+ 	os_memcpy(ssid->bssid, bssid, ETH_ALEN);
+ 	ssid->bssid_set = !is_zero_ether_addr(bssid);
++	wpas_network_bssid_written(wpa_s, ssid, changed);
+ 
+ 	return 0;
+ }
+@@ -3596,6 +3605,7 @@ static int wpa_supplicant_ctrl_iface_set_network(
+ 	struct wpa_ssid *ssid;
+ 	char *name, *value;
+ 	u8 prev_bssid[ETH_ALEN];
++	bool bssid_changed;
+ 
+ 	/* cmd: "<network id> <variable name> <value>" */
+ 	name = os_strchr(cmd, ' ');
+@@ -3626,10 +3636,15 @@ static int wpa_supplicant_ctrl_iface_set_network(
+ 	os_memcpy(prev_bssid, ssid->bssid, ETH_ALEN);
+ 	ret = wpa_supplicant_ctrl_iface_update_network(wpa_s, ssid, name,
+ 						       value);
++	bssid_changed = ssid->bssid_set != prev_bssid_set ||
++		(ssid->bssid_set &&
++		 os_memcmp(ssid->bssid, prev_bssid, ETH_ALEN) != 0);
+ 	if (ret == 0 &&
+ 	    (ssid->bssid_set != prev_bssid_set ||
+ 	     os_memcmp(ssid->bssid, prev_bssid, ETH_ALEN) != 0))
+ 		wpas_notify_network_bssid_set_changed(wpa_s, ssid);
++	if (ret == 0 && os_strcmp(name, "bssid") == 0)
++		wpas_network_bssid_written(wpa_s, ssid, bssid_changed);
+ 
+ 	if (prev_disabled != ssid->disabled &&
+ 	    (prev_disabled == 2 || ssid->disabled == 2))
+@@ -8507,6 +8522,7 @@ static void wpa_supplicant_ctrl_iface_flush(struct wpa_supplicant *wpa_s)
+ 	wpa_s->test_failure = WPAS_TEST_FAILURE_NONE;
+ 	wpa_s->p2p_go_csa_on_inv = 0;
+ 	wpa_s->ignore_auth_resp = 0;
++	wpa_s->hold_connect_work = 0;
+ 	wpa_s->ignore_assoc_disallow = 0;
+ 	wpa_s->disable_sa_query = 0;
+ 	wpa_s->testing_resend_assoc = 0;
+diff --git a/wpa_supplicant/dbus/dbus_new_handlers.c b/wpa_supplicant/dbus/dbus_new_handlers.c
+index 959a68b..ee3d793 100644
+--- a/wpa_supplicant/dbus/dbus_new_handlers.c
++++ b/wpa_supplicant/dbus/dbus_new_handlers.c
+@@ -194,6 +194,8 @@ static struct wpa_supplicant * get_iface_by_dbus_path(
+  * @iter: DBus message iterator containing dictionary of network
+  * properties to set.
+  * @error: On failure, an error describing the failure
++ * @bssid_written: If not %NULL, set to true once a "bssid" entry has been
++ * applied, also if a later entry fails
+  * Returns: TRUE if the request succeeds, FALSE if it failed
+  *
+  * Sets network configuration with parameters given id DBus dictionary
+@@ -201,7 +203,7 @@ static struct wpa_supplicant * get_iface_by_dbus_path(
+ dbus_bool_t set_network_properties(struct wpa_supplicant *wpa_s,
+ 				   struct wpa_ssid *ssid,
+ 				   DBusMessageIter *iter,
+-				   DBusError *error)
++				   DBusError *error, bool *bssid_written)
+ {
+ 	struct wpa_dbus_dict_entry entry = { .type = DBUS_TYPE_STRING };
+ 	DBusMessageIter	iter_dict;
+@@ -275,6 +277,8 @@ dbus_bool_t set_network_properties(struct wpa_supplicant *wpa_s,
+ 		ret = wpa_config_set(ssid, entry.key, value, 0);
+ 		if (ret < 0)
+ 			goto error;
++		if (bssid_written && os_strcmp(entry.key, "bssid") == 0)
++			*bssid_written = true;
+ 		if (ret == 1)
+ 			goto skip_update;
+ 
+@@ -1923,7 +1927,7 @@ DBusMessage * wpas_dbus_handler_add_network(DBusMessage *message,
+ 	}
+ 
+ 	dbus_error_init(&error);
+-	if (!set_network_properties(wpa_s, ssid, &iter, &error)) {
++	if (!set_network_properties(wpa_s, ssid, &iter, &error, NULL)) {
+ 		wpa_printf(MSG_DEBUG,
+ 			   "%s[dbus]: control interface couldn't set network properties",
+ 			   __func__);
+@@ -5552,9 +5556,26 @@ dbus_bool_t wpas_dbus_setter_network_properties(
+ 	struct network_handler_args *net = user_data;
+ 	struct wpa_ssid *ssid = net->ssid;
+ 	DBusMessageIter	variant_iter;
++	int prev_bssid_set = ssid->bssid_set;
++	u8 prev_bssid[ETH_ALEN];
++	bool bssid_written = false;
++	dbus_bool_t ret;
+ 
++	os_memcpy(prev_bssid, ssid->bssid, ETH_ALEN);
+ 	dbus_message_iter_recurse(iter, &variant_iter);
+-	return set_network_properties(net->wpa_s, ssid, &variant_iter, error);
++	ret = set_network_properties(net->wpa_s, ssid, &variant_iter, error,
++				     &bssid_written);
++	/*
++	 * Entries are applied one at a time, so a "bssid" entry may have been
++	 * applied even if a later entry failed.
++	 */
++	if (bssid_written)
++		wpas_network_bssid_written(
++			net->wpa_s, ssid,
++			ssid->bssid_set != prev_bssid_set ||
++			(ssid->bssid_set &&
++			 os_memcmp(ssid->bssid, prev_bssid, ETH_ALEN) != 0));
++	return ret;
+ }
+ 
+ 
+diff --git a/wpa_supplicant/dbus/dbus_new_handlers.h b/wpa_supplicant/dbus/dbus_new_handlers.h
+index a421083..6604335 100644
+--- a/wpa_supplicant/dbus/dbus_new_handlers.h
++++ b/wpa_supplicant/dbus/dbus_new_handlers.h
+@@ -91,7 +91,7 @@ DBusMessage * wpas_dbus_handler_disconnect(DBusMessage *message,
+ dbus_bool_t set_network_properties(struct wpa_supplicant *wpa_s,
+ 				   struct wpa_ssid *ssid,
+ 				   DBusMessageIter *iter,
+-				   DBusError *error);
++				   DBusError *error, bool *bssid_written);
+ 
+ DBusMessage * wpas_dbus_handler_add_network(DBusMessage *message,
+ 					    struct wpa_supplicant *wpa_s);
+diff --git a/wpa_supplicant/dbus/dbus_new_handlers_p2p.c b/wpa_supplicant/dbus/dbus_new_handlers_p2p.c
+index de79178..c32a5cd 100644
+--- a/wpa_supplicant/dbus/dbus_new_handlers_p2p.c
++++ b/wpa_supplicant/dbus/dbus_new_handlers_p2p.c
+@@ -2108,7 +2108,8 @@ dbus_bool_t wpas_dbus_setter_persistent_group_properties(
+ 	 * represented in same manner as network within.
+ 	 */
+ 	dbus_message_iter_recurse(iter, &variant_iter);
+-	return set_network_properties(net->wpa_s, ssid, &variant_iter, error);
++	return set_network_properties(net->wpa_s, ssid, &variant_iter, error,
++				      NULL);
+ }
+ 
+ 
+@@ -2160,7 +2161,7 @@ DBusMessage * wpas_dbus_handler_add_persistent_group(
+ 	wpa_config_set_network_defaults(ssid);
+ 
+ 	dbus_error_init(&error);
+-	if (!set_network_properties(wpa_s, ssid, &iter, &error)) {
++	if (!set_network_properties(wpa_s, ssid, &iter, &error, NULL)) {
+ 		wpa_printf(MSG_DEBUG,
+ 			   "dbus: %s: Control interface could not set persistent group properties",
+ 			   __func__);
+diff --git a/wpa_supplicant/sme.c b/wpa_supplicant/sme.c
+index 7f43216..fa158e2 100644
+--- a/wpa_supplicant/sme.c
++++ b/wpa_supplicant/sme.c
+@@ -1021,6 +1021,7 @@ void sme_authenticate(struct wpa_supplicant *wpa_s,
+ 	cwork->bss = bss;
+ 	cwork->ssid = ssid;
+ 	cwork->sme = 1;
++	wpas_connect_work_set_bssid(cwork, ssid);
+ 
+ #ifdef CONFIG_SAE
+ 	wpa_s->sme.sae.state = SAE_NOTHING;
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index 917aca4..0376efc 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -2369,6 +2369,7 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+ 
+ 	cwork->bss = bss;
+ 	cwork->ssid = ssid;
++	wpas_connect_work_set_bssid(cwork, ssid);
+ 
+ 	if (radio_add_work(wpa_s, bss ? bss->freq : 0, "connect", 1,
+ 			   wpas_start_assoc_cb, cwork) < 0) {
+@@ -6225,6 +6226,13 @@ static void radio_start_next_work(void *eloop_ctx, void *timeout_ctx)
+ 	}
+ 
+ 	wpa_s = work->wpa_s;
++#ifdef CONFIG_TESTING_OPTIONS
++	if (wpa_s->hold_connect_work && radio_work_is_connect(work)) {
++		wpa_dbg(wpa_s, MSG_DEBUG,
++			"Testing: Hold radio work '%s'@%p", work->type, work);
++		return;
++	}
++#endif /* CONFIG_TESTING_OPTIONS */
+ 	os_get_reltime(&now);
+ 	os_reltime_sub(&now, &work->time, &diff);
+ 	wpa_dbg(wpa_s, MSG_DEBUG,
+@@ -6279,6 +6287,121 @@ void radio_remove_works(struct wpa_supplicant *wpa_s,
+ }
+ 
+ 
++/*
++ * Remove connection works for the network. If match is set, only works that
++ * have not yet been started and for which match() returns true are removed.
++ * Returns the number of removed works.
++ */
++static unsigned int radio_remove_pending_connect(
++	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
++	bool (*match)(struct wpa_connect_work *cwork, void *ctx), void *ctx)
++{
++	struct wpa_radio_work *work, *tmp;
++	struct wpa_radio *radio = wpa_s->radio;
++	struct wpa_connect_work *cwork;
++	unsigned int removed = 0;
++
++	dl_list_for_each_safe(work, tmp, &radio->work, struct wpa_radio_work,
++			      list) {
++		if (!radio_work_is_connect(work))
++			continue;
++
++		cwork = work->ctx;
++		if (cwork->ssid != ssid)
++			continue;
++
++		if (match && (work->started || !match(cwork, ctx)))
++			continue;
++
++		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
++			   work->type, work,
++			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
++		work->cb(work, 1);
++		radio_work_free(work);
++		removed++;
++	}
++
++	return removed;
++}
++
++
++/**
++ * wpas_connect_work_set_bssid - Record the network BSSID for connection work
++ * @cwork: Connection work that is being queued
++ * @ssid: Network of the connection work
++ */
++void wpas_connect_work_set_bssid(struct wpa_connect_work *cwork,
++				 const struct wpa_ssid *ssid)
++{
++	cwork->ssid_bssid_set = ssid->bssid_set;
++	if (ssid->bssid_set)
++		os_memcpy(cwork->ssid_bssid, ssid->bssid, ETH_ALEN);
++}
++
++
++struct bssid_write_ctx {
++	struct wpa_ssid *ssid;
++	bool changed;
++};
++
++
++static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
++					 void *ctx)
++{
++	struct bssid_write_ctx *bw = ctx;
++	struct wpa_ssid *ssid = bw->ssid;
++
++	/* A write of the network BSSID replaces an explicit roam request */
++	if (cwork->explicit_roam)
++		return true;
++
++	/* The BSS was selected against a BSSID that no longer applies */
++	if (cwork->bss && !cwork->bss_removed && ssid->bssid_set &&
++	    os_memcmp(cwork->bss->bssid, ssid->bssid, ETH_ALEN) != 0)
++		return true;
++
++	/* The work was queued under the previous value */
++	if (bw->changed &&
++	    (cwork->ssid_bssid_set != ssid->bssid_set ||
++	     (ssid->bssid_set &&
++	      os_memcmp(cwork->ssid_bssid, ssid->bssid, ETH_ALEN) != 0)))
++		return true;
++
++	return false;
++}
++
++
++/**
++ * wpas_network_bssid_written - Network BSSID was written by a request
++ * @wpa_s: Pointer to wpa_supplicant data
++ * @ssid: Network whose bssid parameter was written
++ * @changed: Whether the write changed the value of the parameter
++ *
++ * A request that writes the bssid parameter of a network expresses the
++ * caller's new intent for that network, even when the value does not change.
++ * Connection work for the network that has not yet been started is removed if
++ * it is an explicit roam, if the new value excludes the BSS of the work, or if
++ * the value changed and the work was queued under the previous value.
++ */
++void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
++				struct wpa_ssid *ssid, bool changed)
++{
++	struct bssid_write_ctx ctx;
++
++	if (!wpa_s->radio)
++		return;
++
++	ctx.ssid = ssid;
++	ctx.changed = changed;
++	if (radio_remove_pending_connect(wpa_s, ssid,
++					 connect_work_voided_by_bssid, &ctx)) {
++		/* The start time belonged to the removed connection attempt */
++		wpa_s->roam_start.sec = 0;
++		wpa_s->roam_start.usec = 0;
++	}
++}
++
++
+ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+ {
+ 	struct wpa_radio_work *work;
+diff --git a/wpa_supplicant/wpa_supplicant.conf b/wpa_supplicant/wpa_supplicant.conf
+index d63f73c..4105f7d 100644
+--- a/wpa_supplicant/wpa_supplicant.conf
++++ b/wpa_supplicant/wpa_supplicant.conf
+@@ -855,6 +855,12 @@ fast_reauth=1
+ #
+ # bssid: BSSID (optional); if set, this network block is used only when
+ #	associating with the AP using the configured BSSID
++#	Setting this parameter at run time (SET_NETWORK, BSSID control
++#	interface command, or the D-Bus network Properties) is a new request
++#	for the network, even if the value does not change: connection
++#	attempts for the network that have not yet started are cancelled if
++#	they are explicit roams (ROAM), if the new value excludes their AP, or
++#	if the value changed and they were queued under the previous value.
+ #
+ # ignore_broadcast_ssid: SSID broadcast behavior
+ # Send empty SSID in beacons and ignore probe request frames that do not
+diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
+index 8bb8672..55d1235 100644
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -380,6 +380,10 @@ radio_work_pending(struct wpa_supplicant *wpa_s, const char *type);
+ struct wpa_connect_work {
+ 	unsigned int sme:1;
+ 	unsigned int bss_removed:1;
++	unsigned int explicit_roam:1;
++	/* Network bssid parameter when the work was queued */
++	unsigned int ssid_bssid_set:1;
++	u8 ssid_bssid[ETH_ALEN];
+ 	struct wpa_bss *bss;
+ 	struct wpa_ssid *ssid;
+ };
+@@ -388,6 +392,10 @@ int wpas_valid_bss_ssid(struct wpa_supplicant *wpa_s, struct wpa_bss *test_bss,
+ 			struct wpa_ssid *test_ssid);
+ void wpas_connect_work_free(struct wpa_connect_work *cwork);
+ void wpas_connect_work_done(struct wpa_supplicant *wpa_s);
++void wpas_connect_work_set_bssid(struct wpa_connect_work *cwork,
++				 const struct wpa_ssid *ssid);
++void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
++				struct wpa_ssid *ssid, bool changed);
+ 
+ struct wpa_external_work {
+ 	unsigned int id;
+@@ -1321,6 +1329,7 @@ struct wpa_supplicant {
+ 	unsigned int disable_sa_query:1;
+ 	unsigned int testing_resend_assoc:1;
+ 	unsigned int ignore_sae_h2e_only:1;
++	unsigned int hold_connect_work:1;
+ 	int ft_rsnxe_used;
+ 	struct wpabuf *sae_commit_override;
+ 	enum wpa_alg last_tk_alg;

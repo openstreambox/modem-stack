@@ -1,0 +1,111 @@
+Description: nl80211: Drop pending authentication retry on deauthentication
+ When authentication fails with ENOENT because cfg80211 has expired the
+ BSS entry, the driver wrapper starts a single channel scan and retries
+ the authentication from the scan results with stored parameters. If the
+ station is deauthenticated before those results arrive (for example on
+ an SME authentication timeout or an explicit disconnection), the retry
+ still runs, so the kernel can authenticate with an AP that the core
+ code has already given up on.
+ .
+ Clearing scan_for_auth is not an option, since that would deliver the
+ results of this internal scan to the core code as if it had requested
+ the scan. Instead, mark the retry as cancelled when deauthenticating
+ while scan_for_auth is set. The scan results are still consumed
+ internally, but the retry is skipped and the stored authentication
+ parameters are freed. Starting a new scan clears the mark together with
+ scan_for_auth.
+ .
+ The mark is set before the deauthentication command is sent, so the
+ retry is also dropped if the command fails. Add a TEST_FAIL() point to
+ wpa_driver_nl80211_deauthenticate() for testing that case.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "nl80211: Drop pending authentication retry on deauthentication" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ src/drivers/driver_nl80211.c       | 13 +++++++++++++
+ src/drivers/driver_nl80211.h       |  1 +
+ src/drivers/driver_nl80211_event.c | 12 ++++++++++++
+ src/drivers/driver_nl80211_scan.c  |  2 ++
+ 4 files changed, 28 insertions(+)
+
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index aec179a..0f4f0ea 100644
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -3648,6 +3648,19 @@ static int wpa_driver_nl80211_deauthenticate(struct i802_bss *bss,
+ 	}
+ 	wpa_printf(MSG_DEBUG, "%s(addr=" MACSTR " reason_code=%d)",
+ 		   __func__, MAC2STR(addr), reason_code);
++	if (drv->scan_for_auth) {
++		/*
++		 * The single channel scan for a missing cfg80211 BSS entry is
++		 * still in progress. Its results stay internal to the driver
++		 * wrapper, but the authentication attempt it was started for
++		 * is abandoned, so do not retry it.
++		 */
++		wpa_printf(MSG_DEBUG,
++			   "nl80211: Cancel pending authentication retry");
++		drv->auth_retry_cancelled = 1;
++	}
++	if (TEST_FAIL())
++		return -1;
+ 	nl80211_mark_disconnected(drv);
+ 	ret = wpa_driver_nl80211_mlme(drv, addr, NL80211_CMD_DEAUTHENTICATE,
+ 				      reason_code, 0, bss);
+diff --git a/src/drivers/driver_nl80211.h b/src/drivers/driver_nl80211.h
+index 80d4564..9fb93f4 100644
+--- a/src/drivers/driver_nl80211.h
++++ b/src/drivers/driver_nl80211.h
+@@ -145,6 +145,7 @@ struct wpa_driver_nl80211_data {
+ 	unsigned int poll_command_supported:1;
+ 	unsigned int data_tx_status:1;
+ 	unsigned int scan_for_auth:1;
++	unsigned int auth_retry_cancelled:1;
+ 	unsigned int retry_auth:1;
+ 	unsigned int use_monitor:1;
+ 	unsigned int ignore_next_local_disconnect:1;
+diff --git a/src/drivers/driver_nl80211_event.c b/src/drivers/driver_nl80211_event.c
+index 0f0a01d..7478de0 100644
+--- a/src/drivers/driver_nl80211_event.c
++++ b/src/drivers/driver_nl80211_event.c
+@@ -1337,6 +1337,18 @@ static void send_scan_event(struct wpa_driver_nl80211_data *drv, int aborted,
+ 		drv->scan_for_auth = 0;
+ 		wpa_printf(MSG_DEBUG, "nl80211: Scan results for missing "
+ 			   "cfg80211 BSS entry");
++		if (drv->auth_retry_cancelled) {
++			drv->auth_retry_cancelled = 0;
++			wpa_printf(MSG_DEBUG,
++				   "nl80211: Authentication retry was cancelled");
++			os_free(drv->auth_ie);
++			drv->auth_ie = NULL;
++			drv->auth_ie_len = 0;
++			os_free(drv->auth_data);
++			drv->auth_data = NULL;
++			drv->auth_data_len = 0;
++			return;
++		}
+ 		wpa_driver_nl80211_authenticate_retry(drv);
+ 		return;
+ 	}
+diff --git a/src/drivers/driver_nl80211_scan.c b/src/drivers/driver_nl80211_scan.c
+index b0f0951..3cc054b 100644
+--- a/src/drivers/driver_nl80211_scan.c
++++ b/src/drivers/driver_nl80211_scan.c
+@@ -327,6 +327,7 @@ int wpa_driver_nl80211_scan(struct i802_bss *bss,
+ 
+ 	wpa_dbg(drv->ctx, MSG_DEBUG, "nl80211: scan request");
+ 	drv->scan_for_auth = 0;
++	drv->auth_retry_cancelled = 0;
+ 
+ 	if (TEST_FAIL())
+ 		return -1;
+@@ -1098,6 +1099,7 @@ int wpa_driver_nl80211_vendor_scan(struct i802_bss *bss,
+ 
+ 	wpa_dbg(drv->ctx, MSG_DEBUG, "nl80211: vendor scan request");
+ 	drv->scan_for_auth = 0;
++	drv->auth_retry_cancelled = 0;
+ 
+ 	if (!(msg = nl80211_drv_msg(drv, 0, NL80211_CMD_VENDOR)) ||
+ 	    nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, OUI_QCA) ||

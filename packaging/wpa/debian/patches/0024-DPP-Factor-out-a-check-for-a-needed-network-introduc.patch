@@ -1,0 +1,86 @@
+Description: DPP: Factor out a check for a needed network introduction
+ Move the checks at the start of wpas_dpp_check_connect() that decide
+ whether a connection needs the DPP network introduction protocol into a
+ separate wpas_dpp_intro_needed() function so that other callers can use
+ the same rule without starting the introduction.
+ .
+ This does not change behavior.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "DPP: Factor out a check for a needed network introduction" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/dpp_supplicant.c | 36 +++++++++++++++++++++++++++---------
+ wpa_supplicant/dpp_supplicant.h |  2 ++
+ 2 files changed, 29 insertions(+), 9 deletions(-)
+
+diff --git a/wpa_supplicant/dpp_supplicant.c b/wpa_supplicant/dpp_supplicant.c
+index 5098bfe..fdc3a25 100644
+--- a/wpa_supplicant/dpp_supplicant.c
++++ b/wpa_supplicant/dpp_supplicant.c
+@@ -3133,24 +3133,42 @@ wpas_dpp_tx_introduction_status(struct wpa_supplicant *wpa_s,
+ }
+ 
+ 
+-int wpas_dpp_check_connect(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
+-			   struct wpa_bss *bss)
++/**
++ * wpas_dpp_intro_needed - Check whether a connection needs DPP introduction
++ * @wpa_s: Pointer to wpa_supplicant data
++ * @ssid: Network to connect to
++ * @bss: Target BSS
++ * Returns: true if connecting to the BSS with the network would first run
++ * the DPP network introduction protocol to derive a PMKSA
++ */
++bool wpas_dpp_intro_needed(struct wpa_supplicant *wpa_s,
++			   struct wpa_ssid *ssid, struct wpa_bss *bss)
+ {
+-	struct os_time now;
+-	struct wpabuf *msg;
+-	unsigned int wait_time;
+ 	const u8 *rsn;
+ 	struct wpa_ie_data ied;
+-	size_t len;
+ 
+ 	if (!(ssid->key_mgmt & WPA_KEY_MGMT_DPP) || !bss)
+-		return 0; /* Not using DPP AKM - continue */
++		return false; /* Not using DPP AKM */
+ 	rsn = wpa_bss_get_ie(bss, WLAN_EID_RSN);
+ 	if (rsn && wpa_parse_wpa_ie(rsn, 2 + rsn[1], &ied) == 0 &&
+ 	    !(ied.key_mgmt & WPA_KEY_MGMT_DPP))
+-		return 0; /* AP does not support DPP AKM - continue */
++		return false; /* AP does not support DPP AKM */
+ 	if (wpa_sm_pmksa_exists(wpa_s->wpa, bss->bssid, ssid))
+-		return 0; /* PMKSA exists for DPP AKM - continue */
++		return false; /* PMKSA exists for DPP AKM */
++	return true;
++}
++
++
++int wpas_dpp_check_connect(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
++			   struct wpa_bss *bss)
++{
++	struct os_time now;
++	struct wpabuf *msg;
++	unsigned int wait_time;
++	size_t len;
++
++	if (!wpas_dpp_intro_needed(wpa_s, ssid, bss))
++		return 0; /* No DPP network introduction needed - continue */
+ 
+ 	if (!ssid->dpp_connector || !ssid->dpp_netaccesskey ||
+ 	    !ssid->dpp_csign) {
+diff --git a/wpa_supplicant/dpp_supplicant.h b/wpa_supplicant/dpp_supplicant.h
+index b0d5fcf..23be185 100644
+--- a/wpa_supplicant/dpp_supplicant.h
++++ b/wpa_supplicant/dpp_supplicant.h
+@@ -31,6 +31,8 @@ int wpas_dpp_pkex_remove(struct wpa_supplicant *wpa_s, const char *id);
+ void wpas_dpp_stop(struct wpa_supplicant *wpa_s);
+ int wpas_dpp_init(struct wpa_supplicant *wpa_s);
+ void wpas_dpp_deinit(struct wpa_supplicant *wpa_s);
++bool wpas_dpp_intro_needed(struct wpa_supplicant *wpa_s,
++			   struct wpa_ssid *ssid, struct wpa_bss *bss);
+ int wpas_dpp_check_connect(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
+ 			   struct wpa_bss *bss);
+ int wpas_dpp_controller_start(struct wpa_supplicant *wpa_s, const char *cmd);

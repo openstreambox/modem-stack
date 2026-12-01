@@ -1,0 +1,50 @@
+Description: wpa_supplicant: Honor network BSSID in fast reconnect
+ Fast reconnect after an AP-initiated disconnection with a recoverable
+ reason reuses the current BSS without a scan. It checked that the network
+ was not disabled and that the BSS and SSID were allowed, but not the
+ network's bssid parameter. When bssid was set to another BSS while
+ connected, a disconnection by the current AP sent the station straight
+ back to the BSS that the configuration now excludes.
+ .
+ Skip the fast path when bssid is set and does not match the current BSS,
+ using the same comparison as BSS selection, and fall back to the scan
+ that the existing else branch already requests.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: Honor network BSSID in fast reconnect" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/events.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/wpa_supplicant/events.c b/wpa_supplicant/events.c
+index e64bce7..7785e25 100644
+--- a/wpa_supplicant/events.c
++++ b/wpa_supplicant/events.c
+@@ -3741,7 +3741,10 @@ static void wpa_supplicant_event_disassoc_finish(struct wpa_supplicant *wpa_s,
+ 	    !disallowed_ssid(wpa_s, fast_reconnect->ssid,
+ 			     fast_reconnect->ssid_len) &&
+ 	    !wpas_temp_disabled(wpa_s, fast_reconnect_ssid) &&
+-	    !wpa_is_bss_tmp_disallowed(wpa_s, fast_reconnect)) {
++	    !wpa_is_bss_tmp_disallowed(wpa_s, fast_reconnect) &&
++	    (!fast_reconnect_ssid->bssid_set ||
++	     os_memcmp(fast_reconnect->bssid, fast_reconnect_ssid->bssid,
++		       ETH_ALEN) == 0)) {
+ #ifndef CONFIG_NO_SCAN_PROCESSING
+ 		wpa_dbg(wpa_s, MSG_DEBUG, "Try to reconnect to the same BSS");
+ 		if (wpa_supplicant_connect(wpa_s, fast_reconnect,
+@@ -3753,9 +3756,10 @@ static void wpa_supplicant_event_disassoc_finish(struct wpa_supplicant *wpa_s,
+ 	} else if (fast_reconnect) {
+ 		/*
+ 		 * Could not reconnect to the same BSS due to network being
+-		 * disabled. Use a new scan to match the alternative behavior
+-		 * above, i.e., to continue automatic reconnection attempt in a
+-		 * way that enforces disabled network rules.
++		 * disabled or its BSSID no longer matching the network
++		 * configuration. Use a new scan to match the alternative
++		 * behavior above, i.e., to continue automatic reconnection
++		 * attempt in a way that enforces disabled network rules.
+ 		 */
+ 		wpa_supplicant_req_scan(wpa_s, 0, 100000);
+ 	}

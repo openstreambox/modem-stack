@@ -1,0 +1,189 @@
+Description: wpa_supplicant: End temporary disable and reconnect on a network BSSID write
+ A network BSSID write now cancels queued connection work that does not
+ match it, but the station could still sit idle afterwards:
+ - the cancelled work may have been the only pending attempt, for
+   example a fast reconnect after an AP-initiated disconnection that was
+   queued without a scan;
+ - after WRONG_KEY or CONN_FAILED, the network is temporarily disabled.
+   A scan result that arrived meanwhile only armed the re-enable timer,
+   and CONN_FAILED leaves the station disconnected behind a 5 or 10
+   second scan timer;
+ - after "No suitable network found" under the previous value, the
+   station waits for the next scan_interval.
+ .
+ On a write, end a temporary disable of the network with
+ wpas_clear_temp_disabled(wpa_s, ssid, 0): the failure count is kept, so
+ CONN_FAILED escalation still backs off on repeated failures.
+ .
+ Then, if work was removed or a disable ended, try to connect the way
+ wpas_network_reenabled() does (from recent scan results, otherwise a new
+ scan). That gate is factored out into wpas_network_usable(). Its stock
+ condition (not disconnected by request, and in WPA_SCANNING state) stays
+ unchanged for wpas_network_reenabled(). The BSSID write additionally
+ allows WPA_DISCONNECTED when no connection work is in progress, since
+ the removed work or the disable may have been what the station was
+ waiting for. A changed value on an enabled network that is not
+ temporarily disabled uses the stock condition only, so a network that is
+ still being configured (disabled) does not trigger a scan.
+ .
+ No attempt is started in the authenticating, associating, or handshake
+ states, while connected, with the interface disabled, or after an
+ explicit disconnection request.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: End temporary disable and reconnect on a network BSSID write" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/events.c            | 34 ++++++++++++++++++++++++++++------
+ wpa_supplicant/wpa_supplicant.c    | 35 +++++++++++++++++++++++++++++++++--
+ wpa_supplicant/wpa_supplicant.conf |  6 ++++++
+ wpa_supplicant/wpa_supplicant_i.h  |  2 ++
+ 4 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/wpa_supplicant/events.c b/wpa_supplicant/events.c
+index 25b0c24..e64bce7 100644
+--- a/wpa_supplicant/events.c
++++ b/wpa_supplicant/events.c
+@@ -117,15 +117,29 @@ static int wpas_reenabled_network_time(struct wpa_supplicant *wpa_s)
+ #endif /* CONFIG_NO_SCAN_PROCESSING */
+ 
+ 
+-void wpas_network_reenabled(void *eloop_ctx, void *timeout_ctx)
++/**
++ * wpas_network_usable - Try to connect after a network became usable
++ * @wpa_s: Pointer to wpa_supplicant data
++ * @reason: Reason for debug log
++ * @allow_disconnected: Whether to try also in WPA_DISCONNECTED state when no
++ * connection attempt is in progress
++ *
++ * Connects from recent scan results if possible, or requests a new scan. This
++ * is done only while scanning for a network (and optionally while
++ * disconnected), not during a connection attempt, while connected, or after
++ * an explicit disconnection request.
++ */
++void wpas_network_usable(struct wpa_supplicant *wpa_s, const char *reason,
++			 bool allow_disconnected)
+ {
+-	struct wpa_supplicant *wpa_s = eloop_ctx;
+-
+-	if (wpa_s->disconnected || wpa_s->wpa_state != WPA_SCANNING)
++	if (wpa_s->disconnected)
++		return;
++	if (wpa_s->wpa_state != WPA_SCANNING &&
++	    !(allow_disconnected && wpa_s->wpa_state == WPA_DISCONNECTED &&
++	      !wpa_s->connect_work))
+ 		return;
+ 
+-	wpa_dbg(wpa_s, MSG_DEBUG,
+-		"Try to associate due to network getting re-enabled");
++	wpa_dbg(wpa_s, MSG_DEBUG, "Try to associate due to %s", reason);
+ 	if (wpa_supplicant_fast_associate(wpa_s) != 1) {
+ 		wpa_supplicant_cancel_sched_scan(wpa_s);
+ 		wpa_supplicant_req_scan(wpa_s, 0, 0);
+@@ -133,6 +147,14 @@ void wpas_network_reenabled(void *eloop_ctx, void *timeout_ctx)
+ }
+ 
+ 
++void wpas_network_reenabled(void *eloop_ctx, void *timeout_ctx)
++{
++	struct wpa_supplicant *wpa_s = eloop_ctx;
++
++	wpas_network_usable(wpa_s, "network getting re-enabled", false);
++}
++
++
+ static struct wpa_bss * wpa_supplicant_get_new_bss(
+ 	struct wpa_supplicant *wpa_s, const u8 *bssid)
+ {
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index 0376efc..47daa58 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -6382,23 +6382,54 @@ static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
+  * Connection work for the network that has not yet been started is removed if
+  * it is an explicit roam, if the new value excludes the BSS of the work, or if
+  * the value changed and the work was queued under the previous value.
++ *
++ * A temporary disable of the network ends (without clearing the failure
++ * count). If work was removed or a disable ended, a new connection attempt is
++ * started when the station is scanning or disconnected (but not after an
++ * explicit disconnection request). A changed value on an enabled network
++ * starts one when the station is scanning.
+  */
+ void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
+ 				struct wpa_ssid *ssid, bool changed)
+ {
+ 	struct bssid_write_ctx ctx;
++	unsigned int removed;
++	bool disable_ended = false;
+ 
+ 	if (!wpa_s->radio)
+ 		return;
+ 
+ 	ctx.ssid = ssid;
+ 	ctx.changed = changed;
+-	if (radio_remove_pending_connect(wpa_s, ssid,
+-					 connect_work_voided_by_bssid, &ctx)) {
++	removed = radio_remove_pending_connect(wpa_s, ssid,
++					       connect_work_voided_by_bssid,
++					       &ctx);
++	if (removed) {
+ 		/* The start time belonged to the removed connection attempt */
+ 		wpa_s->roam_start.sec = 0;
+ 		wpa_s->roam_start.usec = 0;
+ 	}
++
++	/*
++	 * End a temporary disable, but keep the failure count so that repeated
++	 * failures still back off.
++	 */
++	if (ssid->disabled_until.sec) {
++		wpas_clear_temp_disabled(wpa_s, ssid, 0);
++		disable_ended = true;
++	}
++
++	/*
++	 * Removed work may have been the only pending connection attempt and a
++	 * temporary disable may have left the station disconnected behind a
++	 * scan timer, so reconnect also from WPA_DISCONNECTED in those cases.
++	 * A changed value reconnects an enabled network that is waiting for
++	 * its next scan.
++	 */
++	if (removed || disable_ended)
++		wpas_network_usable(wpa_s, "network BSSID write", true);
++	else if (changed && !wpas_network_disabled(wpa_s, ssid))
++		wpas_network_usable(wpa_s, "network BSSID change", false);
+ }
+ 
+ 
+diff --git a/wpa_supplicant/wpa_supplicant.conf b/wpa_supplicant/wpa_supplicant.conf
+index 4105f7d..f09b953 100644
+--- a/wpa_supplicant/wpa_supplicant.conf
++++ b/wpa_supplicant/wpa_supplicant.conf
+@@ -861,6 +861,12 @@ fast_reauth=1
+ #	attempts for the network that have not yet started are cancelled if
+ #	they are explicit roams (ROAM), if the new value excludes their AP, or
+ #	if the value changed and they were queued under the previous value.
++#	A temporary disable of the network ends (its failure count is kept).
++#	If an attempt was cancelled or a temporary disable ended, a new
++#	connection attempt is started when the interface is scanning or
++#	disconnected; a changed value starts one when the interface is
++#	scanning. No attempt is started during a connection attempt, while
++#	connected, or after DISCONNECT.
+ #
+ # ignore_broadcast_ssid: SSID broadcast behavior
+ # Send empty SSID in beacons and ignore probe request frames that do not
+diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
+index 55d1235..dd335fd 100644
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -1813,6 +1813,8 @@ int get_shared_radio_freqs(struct wpa_supplicant *wpa_s,
+ 			   int *freq_array, unsigned int len);
+ 
+ void wpas_network_reenabled(void *eloop_ctx, void *timeout_ctx);
++void wpas_network_usable(struct wpa_supplicant *wpa_s, const char *reason,
++			 bool allow_disconnected);
+ 
+ void wpas_vendor_elem_update(struct wpa_supplicant *wpa_s);
+ struct wpa_supplicant * wpas_vendor_elem(struct wpa_supplicant *wpa_s,

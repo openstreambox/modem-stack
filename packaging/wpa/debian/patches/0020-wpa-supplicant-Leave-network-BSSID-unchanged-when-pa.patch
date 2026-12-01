@@ -1,0 +1,89 @@
+Description: wpa_supplicant: Leave network BSSID unchanged when parsing fails
+ The bssid, bssid_hint, and go_p2p_dev_addr parsers passed the network
+ field directly to hwaddr_aton(). hwaddr_parse() stores each octet as it
+ goes, so an invalid value such as 12:34:56:zz:00:00 overwrote the
+ leading octets of the existing address and the set failed while
+ bssid_set (or bssid_hint_set) stayed 1. The configured address then
+ changed even though the control interface or D-Bus caller was told the
+ set failed.
+ .
+ Parse into a local buffer and copy it to the network only on success.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: Leave network BSSID unchanged when parsing fails" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/config.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/wpa_supplicant/config.c b/wpa_supplicant/config.c
+index de08fff..f3494f9 100644
+--- a/wpa_supplicant/config.c
++++ b/wpa_supplicant/config.c
+@@ -357,17 +357,20 @@ static int wpa_config_parse_bssid(const struct parse_data *data,
+ 				  struct wpa_ssid *ssid, int line,
+ 				  const char *value)
+ {
++	u8 addr[ETH_ALEN];
++
+ 	if (value[0] == '\0' || os_strcmp(value, "\"\"") == 0 ||
+ 	    os_strcmp(value, "any") == 0) {
+ 		ssid->bssid_set = 0;
+ 		wpa_printf(MSG_MSGDUMP, "BSSID any");
+ 		return 0;
+ 	}
+-	if (hwaddr_aton(value, ssid->bssid)) {
++	if (hwaddr_aton(value, addr)) {
+ 		wpa_printf(MSG_ERROR, "Line %d: Invalid BSSID '%s'.",
+ 			   line, value);
+ 		return -1;
+ 	}
++	os_memcpy(ssid->bssid, addr, ETH_ALEN);
+ 	ssid->bssid_set = 1;
+ 	wpa_hexdump(MSG_MSGDUMP, "BSSID", ssid->bssid, ETH_ALEN);
+ 	return 0;
+@@ -402,17 +405,20 @@ static int wpa_config_parse_bssid_hint(const struct parse_data *data,
+ 				       struct wpa_ssid *ssid, int line,
+ 				       const char *value)
+ {
++	u8 addr[ETH_ALEN];
++
+ 	if (value[0] == '\0' || os_strcmp(value, "\"\"") == 0 ||
+ 	    os_strcmp(value, "any") == 0) {
+ 		ssid->bssid_hint_set = 0;
+ 		wpa_printf(MSG_MSGDUMP, "BSSID hint any");
+ 		return 0;
+ 	}
+-	if (hwaddr_aton(value, ssid->bssid_hint)) {
++	if (hwaddr_aton(value, addr)) {
+ 		wpa_printf(MSG_ERROR, "Line %d: Invalid BSSID hint '%s'.",
+ 			   line, value);
+ 		return -1;
+ 	}
++	os_memcpy(ssid->bssid_hint, addr, ETH_ALEN);
+ 	ssid->bssid_hint_set = 1;
+ 	wpa_hexdump(MSG_MSGDUMP, "BSSID hint", ssid->bssid_hint, ETH_ALEN);
+ 	return 0;
+@@ -2029,17 +2035,20 @@ static int wpa_config_parse_go_p2p_dev_addr(const struct parse_data *data,
+ 					    struct wpa_ssid *ssid, int line,
+ 					    const char *value)
+ {
++	u8 addr[ETH_ALEN];
++
+ 	if (value[0] == '\0' || os_strcmp(value, "\"\"") == 0 ||
+ 	    os_strcmp(value, "any") == 0) {
+ 		os_memset(ssid->go_p2p_dev_addr, 0, ETH_ALEN);
+ 		wpa_printf(MSG_MSGDUMP, "GO P2P Device Address any");
+ 		return 0;
+ 	}
+-	if (hwaddr_aton(value, ssid->go_p2p_dev_addr)) {
++	if (hwaddr_aton(value, addr)) {
+ 		wpa_printf(MSG_ERROR, "Line %d: Invalid GO P2P Device Address '%s'.",
+ 			   line, value);
+ 		return -1;
+ 	}
++	os_memcpy(ssid->go_p2p_dev_addr, addr, ETH_ALEN);
+ 	ssid->bssid_set = 1;
+ 	wpa_printf(MSG_MSGDUMP, "GO P2P Device Address " MACSTR,
+ 		   MAC2STR(ssid->go_p2p_dev_addr));

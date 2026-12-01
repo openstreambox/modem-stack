@@ -1,0 +1,406 @@
+Description: wpa_supplicant: Report when Roam/ROAM queues nothing and leave no state
+ The D-Bus Roam method and the ROAM control interface command set
+ reassociate and called wpa_supplicant_connect(), and then reported
+ success whether or not a connection attempt was queued. This had a few
+ consequences:
+ - a roam that queued nothing (an allocation or insertion failure, the
+   non-SME path rejecting because of pending connection work, a WPS PBC
+   overlap, or a smart card retry) was reported as successful;
+ - reassociate outlived a roam that was dropped when its BSS went away
+   before the connection work started, so a later scan result
+   re-authenticated with whatever BSS selection picked;
+ - a roam to the currently associated BSS triggered a full
+   re-authentication;
+ - a roam on a DPP network without a PMKSA for the target started a
+   network introduction;
+ - the roam start time recorded for a roam that never happened was later
+   reported as a RoamComplete for an unrelated association.
+ .
+ Move the common part of both callers into wpas_request_roam(). Each
+ caller keeps its own BSS lookup. The request is refused without any
+ state change if the interface is not in the COMPLETED state, if a DPP
+ network introduction would be needed (using wpas_dpp_intro_needed()),
+ if the target is the associated BSS, or if a connection attempt or a BSS
+ transition is in progress.
+ .
+ The roam no longer sets reassociate. With the refusals above, the
+ interface is COMPLETED and the target differs from the current BSSID,
+ so wpa_supplicant_connect() already requests the association.
+ .
+ Connection work queued for the roam is marked with a one-shot
+ explicit_roam_req flag that is copied into the work item and consumed
+ only when radio_add_work() succeeded. The flag never outlives the call.
+ A roam is reported as queued only if the flag was consumed and
+ connection work is pending; only then is roam_in_progress set. A queued
+ explicit roam that has not started is removed first, since
+ sme_authenticate() rejects new work while roam_in_progress is set and
+ the non-SME path rejects any pending work. On failure, the earlier roam
+ start time is restored if connection work is still pending and cleared
+ otherwise. A replaced roam is not restored.
+ .
+ When an explicit roam is dropped at start because its BSS or network is
+ no longer valid, the roam start time is cleared so that no RoamComplete
+ is reported for it. A reassociate set by a BSS transition or by
+ REASSOCIATE is not affected.
+ .
+ The control interface returns FAIL-BUSY when a connection attempt or a
+ BSS transition is in progress and FAIL for the other refusals. D-Bus
+ returns the new fi.w1.wpa_supplicant1.Interface.RoamError error.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: Report when Roam/ROAM queues nothing and leave no state" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ wpa_supplicant/ctrl_iface.c             |  23 ++----
+ wpa_supplicant/dbus/dbus_new.h          |   2 +
+ wpa_supplicant/dbus/dbus_new_handlers.c |  22 +++---
+ wpa_supplicant/sme.c                    |  11 ++-
+ wpa_supplicant/wpa_supplicant.c         | 132 ++++++++++++++++++++++++++++++--
+ wpa_supplicant/wpa_supplicant_i.h       |   4 +
+ 6 files changed, 161 insertions(+), 33 deletions(-)
+
+diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
+index 25d597a..8f19971 100644
+--- a/wpa_supplicant/ctrl_iface.c
++++ b/wpa_supplicant/ctrl_iface.c
+@@ -5642,7 +5642,6 @@ static int wpa_supplicant_ctrl_iface_roam(struct wpa_supplicant *wpa_s,
+ 	u8 bssid[ETH_ALEN];
+ 	struct wpa_bss *bss;
+ 	struct wpa_ssid *ssid = wpa_s->current_ssid;
+-	struct wpa_radio_work *already_connecting;
+ 
+ 	if (hwaddr_aton(addr, bssid)) {
+ 		wpa_printf(MSG_DEBUG, "CTRL_IFACE ROAM: invalid "
+@@ -5670,19 +5669,7 @@ static int wpa_supplicant_ctrl_iface_roam(struct wpa_supplicant *wpa_s,
+ 	 * allow roaming to other networks
+ 	 */
+ 
+-	already_connecting = radio_work_pending(wpa_s, "sme-connect");
+-	wpa_s->reassociate = 1;
+-	wpa_supplicant_connect(wpa_s, bss, ssid);
+-
+-	/*
+-	 * Indicate that an explicitly requested roam is in progress so scan
+-	 * results that come in before the 'sme-connect' radio work gets
+-	 * executed do not override the original connection attempt.
+-	 */
+-	if (!already_connecting && radio_work_pending(wpa_s, "sme-connect"))
+-		wpa_s->roam_in_progress = true;
+-
+-	return 0;
++	return wpas_request_roam(wpa_s, bss, ssid);
+ #endif /* CONFIG_NO_SCAN_PROCESSING */
+ }
+ 
+@@ -12043,8 +12030,14 @@ char * wpa_supplicant_ctrl_iface_process(struct wpa_supplicant *wpa_s,
+ 		wpa_supplicant_ctrl_iface_drop_sa(wpa_s);
+ #endif /* CONFIG_TESTING_OPTIONS */
+ 	} else if (os_strncmp(buf, "ROAM ", 5) == 0) {
+-		if (wpa_supplicant_ctrl_iface_roam(wpa_s, buf + 5))
++		int res = wpa_supplicant_ctrl_iface_roam(wpa_s, buf + 5);
++
++		if (res == -2) {
++			os_memcpy(reply, "FAIL-BUSY\n", 10);
++			reply_len = 10;
++		} else if (res) {
+ 			reply_len = -1;
++		}
+ 	} else if (os_strncmp(buf, "STA_AUTOCONNECT ", 16) == 0) {
+ 		wpa_s->auto_reconnect_disabled = atoi(buf + 16) == 0;
+ 	} else if (os_strncmp(buf, "BSS_EXPIRE_AGE ", 15) == 0) {
+diff --git a/wpa_supplicant/dbus/dbus_new.h b/wpa_supplicant/dbus/dbus_new.h
+index 26bdcb5..7c1cc37 100644
+--- a/wpa_supplicant/dbus/dbus_new.h
++++ b/wpa_supplicant/dbus/dbus_new.h
+@@ -141,6 +141,8 @@ enum wpas_dbus_sta_prop {
+ /* Interface-level errors */
+ #define WPAS_DBUS_ERROR_IFACE_SCAN_ERROR \
+ 	WPAS_DBUS_NEW_IFACE_INTERFACE ".ScanError"
++#define WPAS_DBUS_ERROR_IFACE_ROAM_ERROR \
++	WPAS_DBUS_NEW_IFACE_INTERFACE ".RoamError"
+ 
+ void wpas_dbus_subscribe_noc(struct wpas_dbus_priv *priv);
+ void wpas_dbus_unsubscribe_noc(struct wpas_dbus_priv *priv);
+diff --git a/wpa_supplicant/dbus/dbus_new_handlers.c b/wpa_supplicant/dbus/dbus_new_handlers.c
+index ee3d793..8d9f52f 100644
+--- a/wpa_supplicant/dbus/dbus_new_handlers.c
++++ b/wpa_supplicant/dbus/dbus_new_handlers.c
+@@ -2272,7 +2272,7 @@ DBusMessage * wpas_dbus_handler_roam(DBusMessage *message,
+ 	struct wpa_bss *bss;
+ 	struct wpa_ssid *ssid = wpa_s->current_ssid;
+ 	char *addr;
+-	struct wpa_radio_work *already_connecting;
++	int res;
+ 
+ 	if (!dbus_message_get_args(message, NULL, DBUS_TYPE_STRING, &addr,
+ 				   DBUS_TYPE_INVALID))
+@@ -2296,17 +2296,15 @@ DBusMessage * wpas_dbus_handler_roam(DBusMessage *message,
+ 			message, "Target BSS not found");
+ 	}
+ 
+-	already_connecting = radio_work_pending(wpa_s, "sme-connect");
+-	wpa_s->reassociate = 1;
+-	wpa_supplicant_connect(wpa_s, bss, ssid);
+-
+-	/*
+-	 * Indicate that an explicitly requested roam is in progress so scan
+-	 * results that come in before the 'sme-connect' radio work gets
+-	 * executed do not override the original connection attempt.
+-	 */
+-	if (!already_connecting && radio_work_pending(wpa_s, "sme-connect"))
+-		wpa_s->roam_in_progress = true;
++	res = wpas_request_roam(wpa_s, bss, ssid);
++	if (res == -2)
++		return dbus_message_new_error(
++			message, WPAS_DBUS_ERROR_IFACE_ROAM_ERROR,
++			"Connection attempt or BSS transition in progress");
++	if (res)
++		return dbus_message_new_error(
++			message, WPAS_DBUS_ERROR_IFACE_ROAM_ERROR,
++			"Roam not started");
+ 
+ 	return NULL;
+ #endif /* CONFIG_NO_SCAN_PROCESSING */
+diff --git a/wpa_supplicant/sme.c b/wpa_supplicant/sme.c
+index fa158e2..f02b717 100644
+--- a/wpa_supplicant/sme.c
++++ b/wpa_supplicant/sme.c
+@@ -964,6 +964,11 @@ static void sme_auth_start_cb(struct wpa_radio_work *work, int deinit)
+ 	    !wpas_valid_bss_ssid(wpa_s, cwork->bss, cwork->ssid) ||
+ 	    wpas_network_disabled(wpa_s, cwork->ssid)) {
+ 		wpa_dbg(wpa_s, MSG_DEBUG, "SME: BSS/SSID entry for authentication not valid anymore - drop connection attempt");
++		if (cwork->explicit_roam) {
++			/* No roam completion for a dropped explicit roam */
++			wpa_s->roam_start.sec = 0;
++			wpa_s->roam_start.usec = 0;
++		}
+ 		wpas_connect_work_done(wpa_s);
+ 		return;
+ 	}
+@@ -1022,6 +1027,7 @@ void sme_authenticate(struct wpa_supplicant *wpa_s,
+ 	cwork->ssid = ssid;
+ 	cwork->sme = 1;
+ 	wpas_connect_work_set_bssid(cwork, ssid);
++	cwork->explicit_roam = wpa_s->explicit_roam_req;
+ 
+ #ifdef CONFIG_SAE
+ 	wpa_s->sme.sae.state = SAE_NOTHING;
+@@ -1030,8 +1036,11 @@ void sme_authenticate(struct wpa_supplicant *wpa_s,
+ #endif /* CONFIG_SAE */
+ 
+ 	if (radio_add_work(wpa_s, bss->freq, "sme-connect", 1,
+-			   sme_auth_start_cb, cwork) < 0)
++			   sme_auth_start_cb, cwork) < 0) {
+ 		wpas_connect_work_free(cwork);
++		return;
++	}
++	wpa_s->explicit_roam_req = 0;
+ }
+ 
+ 
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index 47daa58..57d9a9a 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -2370,11 +2370,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+ 	cwork->bss = bss;
+ 	cwork->ssid = ssid;
+ 	wpas_connect_work_set_bssid(cwork, ssid);
++	cwork->explicit_roam = wpa_s->explicit_roam_req;
+ 
+ 	if (radio_add_work(wpa_s, bss ? bss->freq : 0, "connect", 1,
+ 			   wpas_start_assoc_cb, cwork) < 0) {
+ 		os_free(cwork);
++		return;
+ 	}
++	wpa_s->explicit_roam_req = 0;
+ }
+ 
+ 
+@@ -3644,6 +3647,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
+ 	if (cwork->bss_removed || !wpas_valid_bss_ssid(wpa_s, bss, ssid) ||
+ 	    wpas_network_disabled(wpa_s, ssid)) {
+ 		wpa_dbg(wpa_s, MSG_DEBUG, "BSS/SSID entry for association not valid anymore - drop connection attempt");
++		if (cwork->explicit_roam) {
++			/* No roam completion for a dropped explicit roam */
++			wpa_s->roam_start.sec = 0;
++			wpa_s->roam_start.usec = 0;
++		}
+ 		wpas_connect_work_done(wpa_s);
+ 		return;
+ 	}
+@@ -6288,9 +6296,10 @@ void radio_remove_works(struct wpa_supplicant *wpa_s,
+ 
+ 
+ /*
+- * Remove connection works for the network. If match is set, only works that
+- * have not yet been started and for which match() returns true are removed.
+- * Returns the number of removed works.
++ * Remove connection works for the network, or for any network of the
++ * interface if ssid is NULL. If match is set, only works that have not yet
++ * been started and for which match() returns true are removed. Returns the
++ * number of removed works.
+  */
+ static unsigned int radio_remove_pending_connect(
+ 	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
+@@ -6307,7 +6316,7 @@ static unsigned int radio_remove_pending_connect(
+ 			continue;
+ 
+ 		cwork = work->ctx;
+-		if (cwork->ssid != ssid)
++		if (ssid ? cwork->ssid != ssid : work->wpa_s != wpa_s)
+ 			continue;
+ 
+ 		if (match && (work->started || !match(cwork, ctx)))
+@@ -6315,7 +6324,8 @@ static unsigned int radio_remove_pending_connect(
+ 
+ 		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
+ 			   work->type, work,
+-			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
++			   wpa_ssid_txt(cwork->ssid->ssid,
++					cwork->ssid->ssid_len));
+ 		work->cb(work, 1);
+ 		radio_work_free(work);
+ 		removed++;
+@@ -6449,6 +6459,118 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+ }
+ 
+ 
++#ifndef CONFIG_NO_SCAN_PROCESSING
++
++static bool connect_work_is_explicit_roam(struct wpa_connect_work *cwork,
++					  void *ctx)
++{
++	return cwork->explicit_roam;
++}
++
++
++/**
++ * wpas_request_roam - Request a roam to another BSS of the current network
++ * @wpa_s: Pointer to wpa_supplicant data
++ * @bss: Target BSS
++ * @ssid: Current network
++ * Returns: 0 if the roam was queued, -1 if it was refused or nothing was
++ * queued, -2 if a connection attempt or a BSS transition is in progress
++ *
++ * The request is refused without changes if the interface is not connected,
++ * if the connection would need a DPP network introduction, or if the target
++ * is the current BSS. Otherwise, a previously queued explicit roam is
++ * replaced. If no connection work could be queued, the request fails and no
++ * roam is reported as completed for it. The connection work queued for an
++ * explicit roam is removed by a later write of the network BSSID.
++ */
++int wpas_request_roam(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
++		      struct wpa_ssid *ssid)
++{
++	struct os_reltime prev_roam_start;
++	bool queued;
++
++	if (wpa_s->wpa_state != WPA_COMPLETED) {
++		wpa_dbg(wpa_s, MSG_DEBUG, "Roam: Reject - not connected");
++		return -1;
++	}
++
++#ifdef CONFIG_DPP
++	if (wpas_dpp_intro_needed(wpa_s, ssid, bss)) {
++		wpa_dbg(wpa_s, MSG_DEBUG,
++			"Roam: Reject - DPP network introduction needed");
++		return -1;
++	}
++#endif /* CONFIG_DPP */
++
++	if (os_memcmp(bss->bssid, wpa_s->bssid, ETH_ALEN) == 0) {
++		wpa_dbg(wpa_s, MSG_DEBUG, "Roam: Reject - already connected to "
++			MACSTR, MAC2STR(bss->bssid));
++		return -1;
++	}
++
++	if (wpa_s->connect_work) {
++		wpa_dbg(wpa_s, MSG_DEBUG,
++			"Roam: Reject - connection attempt in progress");
++		return -2;
++	}
++
++#ifdef CONFIG_WNM
++	if (wpa_s->bss_trans_mgmt_in_progress) {
++		wpa_dbg(wpa_s, MSG_DEBUG,
++			"Roam: Reject - BSS transition in progress");
++		return -2;
++	}
++#endif /* CONFIG_WNM */
++
++	/* The newer request replaces a pending explicit roam */
++	if (wpa_s->radio)
++		radio_remove_pending_connect(wpa_s, NULL,
++					     connect_work_is_explicit_roam,
++					     NULL);
++
++	prev_roam_start = wpa_s->roam_start;
++
++	/*
++	 * The flag is consumed when connection work is successfully queued for
++	 * this request. It must not outlive the call.
++	 */
++	wpa_s->explicit_roam_req = 1;
++	wpa_supplicant_connect(wpa_s, bss, ssid);
++	queued = !wpa_s->explicit_roam_req;
++	wpa_s->explicit_roam_req = 0;
++
++	if (queued && radio_work_pending(wpa_s, "sme-connect")) {
++		/*
++		 * Indicate that an explicitly requested roam is in progress so
++		 * scan results that come in before the 'sme-connect' radio work
++		 * gets executed do not override the original connection
++		 * attempt.
++		 */
++		wpa_s->roam_in_progress = true;
++		return 0;
++	}
++	if (queued && radio_work_pending(wpa_s, "connect"))
++		return 0;
++
++	wpa_dbg(wpa_s, MSG_DEBUG, "Roam: No connection work queued for "
++		MACSTR, MAC2STR(bss->bssid));
++	/*
++	 * Connection setup may have recorded a roam start time. Keep the
++	 * earlier one only if the connection work it belongs to still exists.
++	 */
++	if (radio_work_pending(wpa_s, "sme-connect") ||
++	    radio_work_pending(wpa_s, "connect")) {
++		wpa_s->roam_start = prev_roam_start;
++	} else {
++		wpa_s->roam_start.sec = 0;
++		wpa_s->roam_start.usec = 0;
++	}
++	return -1;
++}
++
++#endif /* CONFIG_NO_SCAN_PROCESSING */
++
++
+ static void radio_remove_interface(struct wpa_supplicant *wpa_s)
+ {
+ 	struct wpa_radio *radio = wpa_s->radio;
+diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
+index dd335fd..4a18adf 100644
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -394,6 +394,8 @@ void wpas_connect_work_free(struct wpa_connect_work *cwork);
+ void wpas_connect_work_done(struct wpa_supplicant *wpa_s);
+ void wpas_connect_work_set_bssid(struct wpa_connect_work *cwork,
+ 				 const struct wpa_ssid *ssid);
++int wpas_request_roam(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
++		      struct wpa_ssid *ssid);
+ void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
+ 				struct wpa_ssid *ssid, bool changed);
+ 
+@@ -737,6 +739,8 @@ struct wpa_supplicant {
+ 				     * field contains the target BSSID. */
+ 	int reassociate; /* reassociation requested */
+ 	bool roam_in_progress; /* roam in progress */
++	/* Connection work queued next belongs to an explicit roam request */
++	unsigned int explicit_roam_req:1;
+ 	unsigned int reassoc_same_bss:1; /* reassociating to the same BSS */
+ 	unsigned int reassoc_same_ess:1; /* reassociating to the same ESS */
+ 	int disconnected; /* all connections disabled; i.e., do no reassociate
