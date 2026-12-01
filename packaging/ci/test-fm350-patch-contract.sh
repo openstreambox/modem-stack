@@ -116,6 +116,8 @@ done
 grep -Fxq "$RESTART_PATCH_NAME" "$SERIES" ||
 	fail 'series lost the later radio-on tries for an FM350 radio that stays off after the cycle'
 [ -f "$RESTART_PATCH" ] || fail "missing $RESTART_PATCH_NAME"
+later_lock_ready=$(awk '/^\+later_lock_ready \(/,/^\+}/' "$RESTART_PATCH")
+modem_disable=$(awk '/^\+modem_disable \(/,/^\+}/' "$RESTART_PATCH")
 restart_line=$(grep -Fxn "$RESTART_PATCH_NAME" "$SERIES" | cut -d: -f1)
 [ "$restart_line" -gt "$reattach_line" ] ||
 	fail "$RESTART_PATCH_NAME must apply after $REATTACH_PATCH_NAME"
@@ -128,20 +130,43 @@ grep -Fq '+    self->reattach_later_tries = 0;' "$RESTART_PATCH" ||
 	fail 'FM350 later radio-on count is no longer reset by a successful activation'
 grep -Fq '+    delay = mm_fm350gl_radio_on_later_delay (self->reattach_later_tries);' "$RESTART_PATCH" ||
 	fail 'FM350 later radio-on schedule no longer follows the tries already run'
-later_lock_ready=$(awk '/^\+later_lock_ready \(/,/^\+}/' "$RESTART_PATCH")
 printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_later_tries++;' ||
 	fail 'FM350 later radio-on tries are no longer counted when they run, so they would never run out'
-# A disable that waited for a try which turned the radio on puts the radio back to low first.
-grep -A1 -F '+        self->reattach_try_turned_on = self->reattach_in_later;' "$RESTART_PATCH" |
-	grep -Fq '         reattach_finish (self);' ||
-	fail 'FM350 later radio-on try no longer tells a waiting disable that it turned the radio on'
-modem_disable=$(awk '/^\+modem_disable \(/,/^\+}/' "$RESTART_PATCH")
-printf '%s\n' "$modem_disable" | grep -Fq '+    if (!fm350->reattach_try_turned_on) {' ||
-	fail 'FM350 disable no longer checks for a try that just turned the radio on'
+# A try that turned the radio on marks it until the module registers; a disable before then puts the
+# radio back to low first, publishes low and always completes the disable.
+printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_in_later = TRUE;' ||
+	fail 'FM350 later radio-on try no longer marks itself as a later try'
+grep -A1 -F '+        if (self->reattach_in_later)' "$RESTART_PATCH" |
+	grep -Fq '+            self->reattach_try_turned_on = TRUE;' ||
+	fail 'FM350 later radio-on try no longer marks a radio it turned on'
+grep -B3 -F '+        mm_obj_msg (self, "radio already back on (later try %u of %u not needed)",' "$RESTART_PATCH" |
+	grep -Fq 'state == 1) {' ||
+	fail 'FM350 later radio-on try no longer reads +CFUN? first, so it can mark a radio it did not turn on'
+registration_changed=$(awk '/^\+registration_changed \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$registration_changed" | grep -Fq '+        self->reattach_try_turned_on = FALSE;' ||
+	fail 'FM350 registration no longer clears the radio-on mark'
+grep -Fq '+    g_signal_connect (self, "notify::" MM_IFACE_MODEM_3GPP_REGISTRATION_STATE,' "$RESTART_PATCH" ||
+	fail 'FM350 plugin no longer watches the registration for the radio-on mark'
+grep -A1 -F '+    self->reattach_later_tries = 0;' "$RESTART_PATCH" |
+	grep -Fq '+    self->reattach_try_turned_on = FALSE;' ||
+	fail 'FM350 radio-on mark is no longer cleared by an activation'
+grep -A1 -F '         self->reattach_deferrals = 0;' "$RESTART_PATCH" |
+	grep -Fq '+        self->reattach_try_turned_on = FALSE;' ||
+	fail 'FM350 radio-on mark is no longer cleared when a new cycle starts'
+printf '%s\n' "$modem_disable" | grep -Fq '+    if (!fm350->reattach_try_turned_on || registered (fm350)) {' ||
+	fail 'FM350 disable no longer restores low only for a radio-on mark on an unregistered modem'
 printf '%s\n' "$modem_disable" | grep -Fq '+                              "+CFUN=4",' ||
 	fail 'FM350 disable after a try no longer puts the radio back to low power'
-grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);' "$RESTART_PATCH" ||
+[ "$(grep -c -F '"+CFUN=4",' "$RESTART_PATCH")" -eq 1 ] ||
+	fail 'FM350 later radio-on patch sends +CFUN=4 outside the restore for a disable'
+low_ready=$(awk '/^\+disable_after_radio_low_ready \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$low_ready" | grep -Fq '+        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), MM_MODEM_POWER_STATE_LOW);' ||
+	fail 'FM350 disable after a try no longer publishes low power'
+printf '%s\n' "$low_ready" | grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);' ||
 	fail 'FM350 disable after a try no longer completes the disable'
+if printf '%s\n' "$low_ready" | grep -Eq '^\+.*[^_[:alnum:]]return[^_[:alnum:]]'; then
+	fail 'FM350 disable after a try can return without completing the disable'
+fi
 # The cycle's lock is released before the wait (27 s bound), and each try takes it again.
 grep -A1 -F '+    schedule (self, delay, (GSourceFunc) later_cb);' "$RESTART_PATCH" |
 	grep -Fq '+    unlock (self);' ||
@@ -151,7 +176,6 @@ grep -B1 -F '+                                  "fm350gl radio-on retry",' "$RES
 	fail 'FM350 later radio-on tries no longer take the modem operation lock at default priority'
 # Once the lock is held the try checks again (a disable may have taken the lock first) and stands
 # down after an activation.
-later_lock_ready=$(awk '/^\+later_lock_ready \(/,/^\+}/' "$RESTART_PATCH")
 for want in '    why = later_blocker (self);' '    if (self->reattach_cancelled) {'; do
 	printf '%s\n' "$later_lock_ready" | grep -Fq "+$want" ||
 		fail "FM350 later radio-on try no longer checks again once it holds the lock: $want"
@@ -179,7 +203,6 @@ if grep -Eq '^\+.*mm_base_modem_(disable|enable)[[:space:]]*\(' "$RESTART_PATCH"
 	fail 'FM350 later radio-on tries disable or enable the modem, which can override a host radio-off'
 fi
 # A disable drops a try that is still waiting, so it can't hold back a new cycle after the next enable.
-modem_disable=$(awk '/^\+modem_disable \(/,/^\+}/' "$RESTART_PATCH")
 for want in '    if (fm350->reattach_pending && fm350->reattach_operation_id < 0 && fm350->reattach_source_id) {' \
 	'        g_source_remove (fm350->reattach_source_id);' '        fm350->reattach_pending = FALSE;'; do
 	printf '%s\n' "$modem_disable" | grep -Fq "+$want" ||
