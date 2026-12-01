@@ -341,7 +341,7 @@ with `+CME ERROR: 5847` on cid 0, the cycle with both `+CFUN=1` failing, then:
 | later try 1 | none | 30 s later `+CFUN=1`, `+CFUN?` 1; registered; the next connection succeeds. |
 | later try 2 | try 1 fails too | 120 s after that `+CFUN=1` works; connected. |
 | slow module | both cycle tries time out | Cycle lock held 12 s; later try 1 recovers. |
-| all tries fail | every `+CFUN=1` fails | Tries at 30 s, 2 min and 10 min; then power state low, enabled; nothing more. |
+| all tries fail | every `+CFUN=1` answers ERROR | Tries at 30 s, 2 min and 10 min; then enabled, power state unknown (the failed command left nothing to read); nothing more. |
 | host disable | `mmcli -d` 1 s after the cycle | Disabled; no `+CFUN=1` afterwards; the try stands down. |
 | disable, then enable | `mmcli -e` 35 s later | The user's enable powers the radio up; connected. |
 | disable, then `Bearer.Connect` | direct bearer connect after the disable | State floor lifts the modem to enabled; the try still stands down, no `+CFUN=1`. |
