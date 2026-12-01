@@ -14,7 +14,7 @@ Canonical branch: `main`. Sole remote: `origin` → `https://github.com/CERALIVE
 |-----------|----------|------|
 | `control/` | `@ceralive/modem-control` (npm) | TypeScript control library — domain model, ModemManager D-Bus backend, NetworkManager adapter, desired-state reconciler, injected admission/ownership/USB-hub ports, USB composition-mode model + evidence-bundle **ingestion seam**, data-usage sampler + the **usage-policy write surface**, capability-module **support-claim taxonomy + detection**, and the **band-lock** vocabulary + certification catalog (see §§ below). Published to public npm under `@ceralive` as **built ESM + `.d.ts`** across seven entry points (see § PUBLISHED PACKAGE SURFACE). |
 | `cli/` | `modem-control` (bench CLI) | The iteration surface: `probe`/`watch`/`apply`/`set-usb-mode`/`usage`/`certify`/`hil-cycle`, compiled `arm64`+`amd64`, run against real modems. Not published to npm. |
-| `packaging/` | ModemManager stack `.deb`s **+ the first-party companion** | Trixie rebuilds of ModemManager + libmbim + libqmi + libqrtr-glib — packaging only, not a fork. libmbim/libqmi/libqrtr-glib remain source-unmodified; ModemManager carries three owner-approved, BELABOX-derived FM350-GL patches, hardware-validated on the carrier-mediated USB topology after restoring the original `ATZ0` first-enable override (see `POLICY.md` and `docs/adr/ADR-FM350-RNDIS-BEARER.md`), plus two fork fixes on the openstreambox release line (`0004`, two-digit AcT values in `+CREG`/`+CGREG`/`+CEREG`; `0005`, an FM350-GL radio cycle after `+CME ERROR: 5847` on the attach context) — PLUS `ceralive-modem-support`, the `Architecture: all` first-party companion that owns CeraLive's generic modem system assets. |
+| `packaging/` | ModemManager stack `.deb`s **+ the first-party companion** | Trixie rebuilds of ModemManager + libmbim + libqmi + libqrtr-glib — packaging only, not a fork. libmbim/libqmi/libqrtr-glib remain source-unmodified; ModemManager carries three owner-approved, BELABOX-derived FM350-GL patches, hardware-validated on the carrier-mediated USB topology after restoring the original `ATZ0` first-enable override (see `POLICY.md` and `docs/adr/ADR-FM350-RNDIS-BEARER.md`), plus two fork fixes on the openstreambox release line (`0004`, two-digit AcT values in `+CREG`/`+CGREG`/`+CEREG`; `0005`, an FM350-GL radio cycle after `+CME ERROR: 5847` on the attach context). The openstreambox release line also rebuilds trixie's own `network-manager` and `wpa` revisions with a Wi-Fi BSSID patch series each, versioned `+ceralive.N` above stock (`POLICY.md` §1; the source list is `packaging/ci/stack-sources.sh`) — PLUS `ceralive-modem-support`, the `Architecture: all` first-party companion that owns CeraLive's generic modem system assets. |
 
 `control/` + `cli/` are one **Bun** workspace. `packaging/` builds in a **trixie** container —
 the suite the device image runs; `build-stack.sh` refuses a container whose suite disagrees.
@@ -22,7 +22,7 @@ the suite the device image runs; `build-stack.sh` refuses a container whose suit
 ## FIRST-PARTY COMPANION — `ceralive-modem-support`
 
 The first-party `ceralive-modem-support` package keeps CeraLive-owned system assets out of
-all four upstream recipes; the ModemManager FM350-GL source series is a separate, narrowly
+all upstream recipes; the ModemManager FM350-GL source series is a separate, narrowly
 approved exception and owns no companion asset. The companion
 (`packaging/ceralive-modem-support/`, `Architecture: all`) owns the UNCONDITIONAL, generic
 modem system assets — CeraLive's identification-only udev rules, Zero-CD usb-modeswitch
@@ -48,8 +48,11 @@ packaging SHAPE in a clean `debian:trixie` container, while the consumer proofs 
 test` against a real modem, `usb_modeswitch -c`, unit ordering against a real boot journal)
 are BENCH-GATED and must not be faked in a container. Full detail: `packaging/README.md`.
 
-The release manifest emits **`closure_version: 2`**, which adds this one `Architecture: all`
-asset to the frozen 9 × 2 closure as a single row with `build_arch` `all`. It is ONE
+Closure version 2 added this one `Architecture: all` asset to the frozen 9 × 2 closure as a
+single row with `build_arch` `all`. The release manifest now emits **`closure_version: 3`**:
+network-manager and wpa grow the arch-dependent runtime closure to 14 packages, and
+network-manager's own `Architecture: all` binaries are `all` rows exactly like the companion
+(built once, by the amd64 `build-stack.sh` run, into `packaging/build/all/`). It is ONE
 immutable release asset with TWO index memberships; apt-worker's publisher indexes it into
 both per-arch indexes. A per-arch build is forbidden — two byte-different files under one
 package/version key break the immutable-key rule.
@@ -246,7 +249,7 @@ seven specifiers and no more — `.`, `./transport`, `./domain`, `./providers`,
 
 ## PROVENANCE PINS (packaging)
 
-The four rebuilt sources are pinned in `packaging/upstream-pins.yaml`, re-verified end-to-end
+The six rebuilt sources are pinned in `packaging/upstream-pins.yaml`, re-verified end-to-end
 by `packaging/ci/verify-upstream-pins.sh` in an isolated `GNUPGHOME`. Current pins:
 
 | Source | Upstream | Salsa packaging tag |
@@ -255,6 +258,8 @@ by `packaging/ci/verify-upstream-pins.sh` in an isolated `GNUPGHOME`. Current pi
 | libmbim | 1.34.0 | `debian/1.34.0-1` |
 | libqmi | 1.38.0 | `debian/1.38.0-1` |
 | libqrtr-glib | 1.4.0 | `debian/1.4.0-1` |
+| network-manager | 1.52.1 | `debian/1.52.1-1` |
+| wpa | `hostap_2_10` | `debian/2%2.10-24` (`%` encodes the epoch `2:`) |
 
 Each pin carries a **four-link provenance chain**, all re-checked and failing closed with a
 named field on any drift:
@@ -278,7 +283,10 @@ arch-dependent stanzas + enumerated `-dbgsym`) for exact per-source set **equali
 weekly (plus `workflow_dispatch`) and calls `packaging/ci/check-upstream-freshness.sh`, which
 enumerates each source's upstream release tags and salsa `debian/*` packaging tags via
 `git ls-remote --tags`, filters the development series out, and compares the survivors to the
-four pins above. On `behind` it opens **or updates** ONE issue labelled `upstream-freshness`,
+ModemManager-stack pins above. network-manager and wpa rebuild the suite's own revision, so
+they are compared with the newest version in the trixie, trixie-security and trixie-updates
+`Sources` indexes instead; a newer one (e.g. `+deb13u1`) is `behind` and is rebuilt as
+`<that version>+ceralive.N`. On `behind` it opens **or updates** ONE issue labelled `upstream-freshness`,
 and closes it when everything is current again. It is **issue-only**: it never edits
 `upstream-pins.yaml` and never dispatches a build, which is why it is the only workflow here
 holding `issues: write` and no dispatch token. A newer upstream release with no matching
@@ -1642,15 +1650,19 @@ bun run verify:consumers  # install the tarball into standalone Node 26 + Bun pr
 ```
 
 `packaging/` runs in a `debian:$TARGET_SUITE` container (default `trixie`); its contract/verification scripts live
-under `packaging/ci/`. The four sources' `debian/` recipes are checked in at
-`packaging/<Source>/debian/` (`ModemManager`, `libmbim`, `libqmi`, `libqrtr-glib` — matching
-their pinned salsa commits except the suite adaptations and the ModemManager patch series
-(the approved FM350-GL patches and the fork's `0004` and `0005`) documented in `packaging/SUITE-ADAPTATIONS.md`).
+under `packaging/ci/`. The sources' `debian/` recipes are checked in at
+`packaging/<Source>/debian/` (`ModemManager`, `libmbim`, `libqmi`, `libqrtr-glib`,
+`network-manager`, `wpa` — matching their pinned salsa commits except the suite adaptations and
+the ModemManager patch series (the approved FM350-GL patches and the fork's `0004` and `0005`)
+documented in `packaging/SUITE-ADAPTATIONS.md`, and the fork's network-manager and wpa patch
+series recorded in `POLICY.md`).
 `packaging/ci/build-stack.sh <amd64|arm64>` (suite-parameterized: `TARGET_SUITE`, default
 `trixie`) rebuilds
 them from source in the mandatory bootstrap order (`libqrtr-glib → libmbim → libqmi →
-modemmanager`) via a temporary local apt repo, on native amd64 or full-system-QEMU arm64
-(never cross-built), and asserts the 9-package runtime closure. `.deb` output lands in the
+modemmanager → network-manager → wpa`) via a temporary local apt repo, on native amd64 or
+full-system-QEMU arm64 (never cross-built), and asserts the 14-package arch-dependent runtime
+closure (plus network-manager's arch:all runtime packages on amd64). `TEST_BUILD=1` makes a
+test build into `packaging/build-osbtest/` (see `packaging/README.md`, "Test builds"). `.deb` output lands in the
 gitignored `packaging/build/<arch>/`.
 
 **BUILD-SUITE PARITY IS A GATE.** The build container's own `VERSION_CODENAME` must equal
@@ -1679,7 +1691,7 @@ major action versions, per-manager caches, weekly grouped Dependabot, test-befor
   `control/scripts/verify-consumers.ts` refuses any major but 26.
   `cancel-in-progress: true`.
 - **`.github/workflows/ci-packaging.yml`** — paths-filtered PR + push(`main`) container lane
-  for `packaging/**`: runs the packaging contract scripts in `debian:trixie`. The four
+  for `packaging/**`: runs the packaging contract scripts in `debian:trixie`. The
   `debian/` recipes and `build-stack.sh` now exist; the full contract suite (metadata /
   closure / upgrade / rollback / daemon smoke) lands in a later task.
   `cancel-in-progress: true`.
@@ -1706,7 +1718,7 @@ major action versions, per-manager caches, weekly grouped Dependabot, test-befor
      the bootstrap case, not an error) → **Detect changed sources (per-source verdicts)**
      (`packaging/ci/detect-changed-sources.sh --out verdicts.txt`) → **Stage carry-forward debs
      (unchanged sources, sha256-verified)** (`packaging/ci/stage-carryforward-debs.sh`) →
-     **Build the MM 1.24 stack (.deb) — amd64 + arm64** (`build-stack.sh amd64` /`arm64`,
+     **Build the upstream sources (.deb) — amd64 + arm64** (`build-stack.sh amd64` /`arm64`,
      with `VERDICTS_FILE` + the already-resolved `PREV_MANIFEST_FILE`) → **Package contract
      suite** (amd64 full, arm64 metadata) → **Daemon smoke (amd64)** → **Build the first-party
      companion .deb (Architecture: all)** (UNCONDITIONAL — the companion is never detected and
@@ -1758,13 +1770,14 @@ major action versions, per-manager caches, weekly grouped Dependabot, test-befor
   `cancel-in-progress: false` (never cancel a release/publish mid-run).
 - **`.github/workflows/upstream-watch.yml`** — the weekly **upstream freshness watch**
   (schedule + `workflow_dispatch`, `cancel-in-progress: false`). Runs
-  `packaging/ci/check-upstream-freshness.sh`, which enumerates each source's upstream release
-  tags and salsa `debian/*` packaging tags via `git ls-remote --tags`, filters out the
-  development series, and compares the survivors to the pins. On `behind` it opens **or
+  `packaging/ci/check-upstream-freshness.sh`, which enumerates each ModemManager-stack source's
+  upstream release tags and salsa `debian/*` packaging tags via `git ls-remote --tags`, filters
+  out the development series, and compares the survivors to the pins; network-manager and wpa
+  are compared with the trixie, trixie-security and trixie-updates `Sources` indexes. On `behind` it opens **or
   updates** ONE issue labelled `upstream-freshness`; when everything is current again it closes
   it. **Issue-only** — it never edits `packaging/upstream-pins.yaml` and never dispatches a
   build, which is why it is the ONLY workflow here that escalates `issues: write` and why it
-  holds no dispatch token. The stable filter is the substance: all four projects publish their
+  holds no dispatch token. The stable filter is the substance: all four ModemManager-stack projects publish their
   unstable train on the same tag namespace (ModemManager `1.25.95` → Debian *experimental*), so
   `-rc`/`-dev`, non-`X.Y.Z`, **odd-minor** and `.9x`-micro tags are rejected, as are `~`-bearing
   Debian revisions. A newer upstream release with no Debian packaging tag reports the distinct

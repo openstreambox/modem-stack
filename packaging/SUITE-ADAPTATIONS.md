@@ -8,13 +8,16 @@ fails at load with a `GLIBC_` symbol error that no build step can observe, so
 `build-stack.sh` asserts the container's own `VERSION_CODENAME` equals `TARGET_SUITE` and
 **refuses the build** on drift. Parity is a gate here, not a convention.
 
-The four sources are rebuilt from their **pinned sid `debian/<ver>-<rev>` packaging**
+The four ModemManager-stack sources are rebuilt from their **pinned sid `debian/<ver>-<rev>` packaging**
 ([`upstream-pins.yaml`](upstream-pins.yaml) `salsa_commit_sha`). libmbim, libqmi, and
 libqrtr-glib carry zero source patches. ModemManager carries only the project-owner-approved,
 three-patch BELABOX-derived FM350-GL series documented in
 [`ADR-FM350-RNDIS-BEARER.md`](../docs/adr/ADR-FM350-RNDIS-BEARER.md) and
 [`POLICY.md`](../POLICY.md), plus the fork's generic registration-parser fix `0004` and its
-FM350-GL radio cycle `0005`.
+FM350-GL radio cycle `0005`. network-manager and wpa (openstreambox release line) are rebuilt
+from trixie's own packaging (`debian/1.52.1-1`, `debian/2%2.10-24`), so they need none of the
+adaptations below; they differ from their salsa tags only by the fork patch series recorded in
+`POLICY.md`.
 
 That pinned packaging is **sid packaging, and sid is ahead of trixie** — so it does not build
 unmodified here either. A small set of **packaging-metadata** adaptations is applied, limited

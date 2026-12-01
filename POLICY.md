@@ -59,12 +59,33 @@ Requirement 3 is an independent review, with the fork owner's merge into the rel
 as the sign-off. It is retired when upstream ModemManager or the module firmware handles
 the refusal.
 
+**Fork release-line waiver, Wi-Fi BSSID reapply, 2026-12-01.** The openstreambox release line
+also rebuilds two Debian sources outside the ModemManager stack, `network-manager` and `wpa`,
+each at trixie's own revision with a quilt series in `packaging/<source>/debian/patches/`.
+Their versions are `<trixie version>+ceralive.N`, so they replace the stock packages as a
+plain upgrade (`docs/VERSIONING.md`). The network-manager series lets a reapply of
+`802-11-wireless.bssid` move an activated station to the chosen BSS; the wpa series makes a
+bssid write on a network cancel the connection work already queued for it. Patches backported
+unchanged from upstream releases record their upstream commit. It is a fourth, separate
+waiver of §1, held by the openstreambox fork and limited to its release line, on the same
+terms as the `0004` and `0005` waivers. Requirement 1: a live Wi-Fi station cannot be moved
+to a chosen BSS through NetworkManager's Reapply, and a bssid write does not cancel queued
+connection work in wpa_supplicant, so a rebuild without the series cannot do it.
+Requirement 2 is **not met**: the series are prepared for upstream (NetworkManager on
+freedesktop GitLab, hostap on its mailing list) and not yet offered; each such patch records
+`Forwarded: no`. Requirement 3 is an independent review, with the fork owner's merge into
+the release line as the sign-off. Patches used only by test builds live in
+`packaging/<source>/test-patches/`, are applied only under `TEST_BUILD=1`, and produce
+`~osbtest` versions that every release script refuses (`packaging/README.md`, "Test builds").
+The waiver is retired when upstream NetworkManager and wpa_supplicant ship equivalent
+behaviour, at which point the sources return to stock or are dropped from the release line.
+
 ## 2. Upstream-contribution-first
 
 For anything that is genuinely a modem-support improvement — udev rules, ModemManager
 plugins, device quirks, port-type hints — **the contribution goes upstream first**, except
 for the dated FM350-GL owner exception and the openstreambox release-line waivers for patches
-`0004` and `0005`, all recorded in §1.
+`0004` and `0005` and for the network-manager and wpa series, all recorded in §1.
 
 - New device support, mode-switch quirks, and plugin changes are proposed to upstream
   ModemManager / the Debian packaging, not accreted as local carry.

@@ -88,7 +88,7 @@ carried forward from `.1` would produce:
 ### The legacy suffix, and the migration into counters
 
 Every release through `v0.2.0` used a different scheme: one `~ceralive<X.Y.Z>` suffix,
-identical across all four sources, taken from the release tag. Those artifacts are
+identical across the four sources then rebuilt, taken from the release tag. Those artifacts are
 published and unchanged — `1.24.2-2~ceralive0.2.0` is still exactly what a fleet device has
 installed. What changed is what the pipeline produces from here on.
 
@@ -96,7 +96,7 @@ There is no release that mixes the two schemes. The first release built from the
 differential pipeline **force-rebuilds every source at `.1`**, because this effort's own
 changes under `packaging/ci/**` are a shared build input, and a shared-input change in the
 diff against the last published release force-alls on its own. So the transition happens in
-one release, for all four sources at once, and no manifest ever carries a legacy suffix
+one release, for all of them at once, and no manifest ever carries a legacy suffix
 beside a counter suffix.
 
 ### Why the tilde (`~`), and why the chain still orders
@@ -133,6 +133,38 @@ The exact injection command, run once per **rebuilt** source, is:
 ```sh
 dch --force-bad-version --newversion "<upstream>-<rev>~ceralive.N" "CeraLive rebuild"
 ```
+
+### Above-stock sources: network-manager and wpa (`+`)
+
+The openstreambox release line also rebuilds `network-manager` and `wpa`. These are not newer
+upstream releases: they are trixie's **own** revisions (`1.52.1-1`, `2:2.10-24`) with a patch
+series, and they replace packages the device image already installs from trixie. A `~` suffix
+would sort them **below** the installed stock package, so moving to them would be a downgrade.
+They use the plus form instead:
+
+```
+<debian-version>+ceralive.N
+```
+
+with the same per-source counter rules as above (derivation from every previous-manifest row,
+coherence-checked, `.1` bootstrap). `+` sorts **above** the bare version, so stock → ours is a
+plain `apt` upgrade, and the contract suite performs it without `--allow-downgrades`. The epoch
+is part of the version (`2:2.10-24+ceralive.1`); `.deb` file names drop it, which is why the
+release manifest reads each version from the deb's control data (`dpkg-deb -f`), not from its
+file name. `suffix-contract.sh` proves this chain with real `dpkg --compare-versions`
+(`above_stock_chain`):
+
+```
+<base> < <base>+ceralive.0~dev < <base>+ceralive.1~osbtest1 < <base>+ceralive.1
+  < <base>+ceralive.2 < <base>+ceralive.10 < <base>+deb13u1 < <base>+deb13u1+ceralive.1
+```
+
+A Debian stable or security update (`+deb13uN`) sorts above every rebuild of the previous
+revision, so a device would leave our build for it. The freshness watch therefore tracks the
+trixie, trixie-security and trixie-updates suites for these two sources and reports such an
+update as `behind`; it is re-pinned and rebuilt as `<that version>+ceralive.N`. Each source has
+exactly one suffix form (`ci/stack-sources.sh`); a `~ceralive` row for an above-stock source,
+or the reverse, fails coherence closed.
 
 ### The manifest header states the scheme, not a value
 
@@ -187,7 +219,13 @@ dev version:
 ```
 
 i.e. `<upstream>-<rev>~ceralive0.0.0~dev`, which sorts below every real release
-(`0.0.0~dev < 0.1.0`) and is never published.
+(`0.0.0~dev < 0.1.0`) and is never published. network-manager and wpa use
+`<debian-version>+ceralive.0~dev`, still above stock and below every release counter.
+
+**Test builds** (`TEST_BUILD=1 build-stack.sh`, `packaging/README.md`, "Test builds") append
+`~osbtest1` to whatever version the build would otherwise get. The label marks test-only code;
+the manifest generator, the carry-forward stager and the release reconciler refuse any `.deb`
+that carries it.
 
 ## npm version provenance
 
@@ -197,5 +235,5 @@ verifies that `package.json`, `control/package.json`, and `cli/package.json` all
 before publishing. The companion build receives that same tag through `RELEASE_VERSION`,
 which `build-companion.sh` converts to the bare companion version and validates from the
 produced `.deb`. To cut a release, bump all three `package.json` versions, commit, then
-create the matching `vX.Y.Z` tag. The four upstream `.deb` sources retain their independent
+create the matching `vX.Y.Z` tag. The upstream `.deb` sources retain their independent
 per-source counter versions; only first-party artifacts obey this tag-version unity rule.
