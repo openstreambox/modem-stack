@@ -168,9 +168,9 @@ ModemManager 1.24.2 source, the first three of them BELABOX-derived:
 5. An fm350gl radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) after the module refuses its
    attach context with `+CME ERROR: 5847`, bounded and under the operation lock, with unit
    tests (openstreambox fork carry, see below).
-6. If the radio stays off after that cycle, one disable and enable of the modem under its
-   operation lock, so ModemManager's own enable powers the radio up, with unit tests
-   (openstreambox fork carry, extends patch 5).
+6. If the radio stays off after that cycle, up to three later radio-on tries, each under the
+   operation lock, while the modem stays enabled, with unit tests (openstreambox fork carry,
+   extends patch 5).
 
 All three retain BELABOX author `rationalsa <belaboxproject@gmail.com>` and record
 `Forwarded: no`. The project owner approved this exact carry on 2026-08-22 under the narrow
