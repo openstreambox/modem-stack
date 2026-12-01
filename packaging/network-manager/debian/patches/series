@@ -1,1 +1,5 @@
 Force-online-state-with-unmanaged-devices.patch
+0001-wifi-ask-for-new-secrets-only-while-configuring.patch
+0002-wifi-use-gint64-for-the-last-seen-timestamp.patch
+0003-supplicant-add-calls-to-set-the-network-bssid-and-to-roam.patch
+0004-wifi-allow-reapplying-the-bssid-on-an-activated-station.patch

@@ -1,0 +1,4 @@
+# Test builds only (TEST_BUILD=1, see packaging/README.md, "Test builds"). Appended after the
+# release series by test-build.sh, which also passes -Dwifi_reapply_test_hold=true. Without
+# that option the patch compiles nothing in.
+0005-test-only-wifi-optionally-hold-a-bssid-reapply.patch

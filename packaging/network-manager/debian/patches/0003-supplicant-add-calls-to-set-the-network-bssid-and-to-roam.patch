@@ -1,0 +1,175 @@
+Description: supplicant: add calls to set the BSSID of the network and to roam
+ Add nm_supplicant_interface_set_network_bssid(), which sets the
+ "bssid" property of the network that NetworkManager added for the
+ current connection, and nm_supplicant_interface_roam(), which calls
+ the interface's "Roam" method. Also add
+ nm_supplicant_interface_get_network_path() so that a caller can tell
+ whether the network was replaced in the meantime.
+ .
+ The "Set" call is sent before the function returns, so a later call
+ on the same connection reaches the supplicant after it. Its result is
+ reported to the caller, also when the cancellable was cancelled, so
+ that the caller can release its data.
+ .
+ These are used by the next commit to reapply the BSSID of an active
+ Wi-Fi connection.
+ .
+ Written for upstream NetworkManager (main), not offered yet.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ src/core/supplicant/nm-supplicant-interface.c | 113 ++++++++++++++++++
+ src/core/supplicant/nm-supplicant-interface.h |  14 +++
+ 2 files changed, 127 insertions(+)
+
+diff --git a/src/core/supplicant/nm-supplicant-interface.c b/src/core/supplicant/nm-supplicant-interface.c
+index d5f56dc..6f2e4b3 100644
+--- a/src/core/supplicant/nm-supplicant-interface.c
++++ b/src/core/supplicant/nm-supplicant-interface.c
+@@ -2167,6 +2167,119 @@ nm_supplicant_interface_disconnect(NMSupplicantInterface *self)
+     }
+ }
+ 
++static void
++set_network_bssid_cb(GObject *source, GAsyncResult *result, gpointer user_data)
++{
++    gs_unref_object NMSupplicantInterface *self  = NULL;
++    gs_unref_variant GVariant             *res   = NULL;
++    gs_free_error GError                  *error = NULL;
++    NMSupplicantInterfaceSetBssidCb        callback;
++    gpointer                               callback_user_data;
++
++    nm_utils_user_data_unpack(user_data, &self, &callback, &callback_user_data);
++
++    res = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
++    if (error)
++        g_dbus_error_strip_remote_error(error);
++
++    callback(self, error, callback_user_data);
++}
++
++/**
++ * nm_supplicant_interface_set_network_bssid:
++ * @self: the #NMSupplicantInterface
++ * @bssid: (nullable): the BSSID to restrict the current network to, or %NULL
++ *   to remove the restriction
++ * @cancellable: (nullable): a #GCancellable
++ * @callback: invoked with the result
++ * @user_data: user data for @callback
++ *
++ * Sets the "bssid" of the network that was added for the current connection
++ * attempt. This only changes which BSS the supplicant may select; it does not
++ * move the station by itself.
++ *
++ * The method call is sent before this function returns. Cancelling @cancellable
++ * does not withdraw it; @callback is then invoked with a cancellation error.
++ *
++ * Returns: %FALSE if there is no network to update. In that case nothing is
++ *   sent and @callback is not invoked.
++ */
++gboolean
++nm_supplicant_interface_set_network_bssid(NMSupplicantInterface          *self,
++                                          const char                     *bssid,
++                                          GCancellable                   *cancellable,
++                                          NMSupplicantInterfaceSetBssidCb callback,
++                                          gpointer                        user_data)
++{
++    NMSupplicantInterfacePrivate *priv;
++    GVariantBuilder               builder;
++
++    g_return_val_if_fail(NM_IS_SUPPLICANT_INTERFACE(self), FALSE);
++    g_return_val_if_fail(callback, FALSE);
++
++    priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
++
++    if (!priv->net_path)
++        return FALSE;
++
++    g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
++    g_variant_builder_add(&builder, "{sv}", "bssid", g_variant_new_string(bssid ?: "any"));
++
++    g_dbus_connection_call(priv->dbus_connection,
++                           priv->name_owner->str,
++                           priv->net_path,
++                           DBUS_INTERFACE_PROPERTIES,
++                           "Set",
++                           g_variant_new("(ssv)",
++                                         NM_WPAS_DBUS_IFACE_NETWORK,
++                                         "Properties",
++                                         g_variant_builder_end(&builder)),
++                           G_VARIANT_TYPE("()"),
++                           G_DBUS_CALL_FLAGS_NONE,
++                           DBUS_TIMEOUT_MSEC,
++                           cancellable,
++                           set_network_bssid_cb,
++                           nm_utils_user_data_pack(g_object_ref(self), callback, user_data));
++    return TRUE;
++}
++
++/**
++ * nm_supplicant_interface_roam:
++ * @self: the #NMSupplicantInterface
++ * @bssid: the BSSID of the current network to roam to
++ *
++ * Asks the supplicant to roam to @bssid. The result is only logged; the
++ * outcome shows in the interface state and the current BSS.
++ */
++void
++nm_supplicant_interface_roam(NMSupplicantInterface *self, const char *bssid)
++{
++    g_return_if_fail(NM_IS_SUPPLICANT_INTERFACE(self));
++    g_return_if_fail(bssid);
++
++    _dbus_connection_call_simple(self,
++                                 NM_WPAS_DBUS_IFACE_INTERFACE,
++                                 "Roam",
++                                 g_variant_new("(s)", bssid),
++                                 G_VARIANT_TYPE("()"),
++                                 "roam");
++}
++
++/**
++ * nm_supplicant_interface_get_network_path:
++ * @self: the #NMSupplicantInterface
++ *
++ * Returns: (nullable): the D-Bus object path of the network that was added
++ *   for the current connection attempt, or %NULL.
++ */
++const char *
++nm_supplicant_interface_get_network_path(NMSupplicantInterface *self)
++{
++    g_return_val_if_fail(NM_IS_SUPPLICANT_INTERFACE(self), NULL);
++
++    return NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self)->net_path;
++}
++
+ static void
+ disconnect_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+ {
+diff --git a/src/core/supplicant/nm-supplicant-interface.h b/src/core/supplicant/nm-supplicant-interface.h
+index b8d9b01..f136551 100644
+--- a/src/core/supplicant/nm-supplicant-interface.h
++++ b/src/core/supplicant/nm-supplicant-interface.h
+@@ -131,6 +131,20 @@ void nm_supplicant_interface_disconnect_async(NMSupplicantInterface            *
+                                               NMSupplicantInterfaceDisconnectCb callback,
+                                               gpointer                          user_data);
+ 
++typedef void (*NMSupplicantInterfaceSetBssidCb)(NMSupplicantInterface *iface,
++                                                GError                *error,
++                                                gpointer               user_data);
++
++gboolean nm_supplicant_interface_set_network_bssid(NMSupplicantInterface          *self,
++                                                   const char                     *bssid,
++                                                   GCancellable                   *cancellable,
++                                                   NMSupplicantInterfaceSetBssidCb callback,
++                                                   gpointer                        user_data);
++
++void nm_supplicant_interface_roam(NMSupplicantInterface *self, const char *bssid);
++
++const char *nm_supplicant_interface_get_network_path(NMSupplicantInterface *self);
++
+ typedef void (*NMSupplicantInterfaceRequestScanCallback)(NMSupplicantInterface *self,
+                                                          GCancellable          *cancellable,
+                                                          gpointer               user_data);

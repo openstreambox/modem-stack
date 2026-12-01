@@ -1,0 +1,103 @@
+Description: wifi: test builds only: optionally hold a BSSID reapply
+ Not for release builds. Add the meson option "wifi_reapply_test_hold"
+ (off by default). When it is enabled, and the file
+ /run/NetworkManager/test-wifi-reapply-hold exists at the time of a
+ reapply that changes 802-11-wireless.bssid, NetworkManager blocks for
+ the number of milliseconds in that file (300 if it is empty or not a
+ number, at most 10000) after the reapply was admitted and before it
+ sets the BSSID of the supplicant network. The reply to the reapply is
+ still sent after that call, so a client that reads the supplicant
+ state after the reply sees the new BSSID or the failure.
+ .
+ This lets a test start an association while a reapply is in progress.
+ Without the option the code is not compiled and the file is never
+ read.
+ .
+ TEST BUILDS ONLY. Inert unless the package is configured with
+ -Dwifi_reapply_test_hold=true, which only the test build sets. Never
+ enabled in a release build.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: vendor
+Forwarded: not-needed
+Last-Update: 2026-12-01
+---
+ meson_options.txt                      |  1 +
+ src/core/devices/wifi/meson.build      |  6 ++++++
+ src/core/devices/wifi/nm-device-wifi.c | 24 ++++++++++++++++++++++++
+ 3 files changed, 31 insertions(+)
+
+diff --git a/meson_options.txt b/meson_options.txt
+index fe696aa..32d10c3 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -77,3 +77,4 @@ option('libpsl', type: 'boolean', value: true, description: 'Link against libpsl
+ option('crypto', type: 'combo', choices: ['nss', 'gnutls', 'null'], value: 'nss', description: 'Cryptography library to use for certificate and key operations')
+ option('qt', type: 'combo', choices: ['auto', 'true', 'false'], value: 'auto', description: 'enable Qt examples')
+ option('readline', type: 'combo', choices: ['auto', 'libreadline', 'libedit', 'none'], description: 'Using readline (auto) or libedit)')
++option('wifi_reapply_test_hold', type: 'boolean', value: false, description: 'Test builds only: allow a file under the run directory to hold a BSSID reapply before the supplicant is updated. Never enable in a release build')
+diff --git a/src/core/devices/wifi/meson.build b/src/core/devices/wifi/meson.build
+index 715bc0c..232f44c 100644
+--- a/src/core/devices/wifi/meson.build
++++ b/src/core/devices/wifi/meson.build
+@@ -9,6 +9,11 @@ if enable_iwd
+   )
+ endif
+ 
++wifi_c_args = []
++if get_option('wifi_reapply_test_hold')
++  wifi_c_args += '-DWITH_WIFI_REAPPLY_TEST_HOLD=1'
++endif
++
+ libnm_device_plugin_wifi_static = static_library(
+   'nm-device-plugin-wifi-static',
+   sources: files(
+@@ -23,6 +28,7 @@ libnm_device_plugin_wifi_static = static_library(
+   dependencies: [
+     core_plugin_dep,
+   ],
++  c_args: wifi_c_args,
+ )
+ 
+ libnm_device_plugin_wifi_static_dep = declare_dependency(
+diff --git a/src/core/devices/wifi/nm-device-wifi.c b/src/core/devices/wifi/nm-device-wifi.c
+index 43f2d2f..bc64e38 100644
+--- a/src/core/devices/wifi/nm-device-wifi.c
++++ b/src/core/devices/wifi/nm-device-wifi.c
+@@ -3855,6 +3855,26 @@ reapply_bssid_set_cb(NMSupplicantInterface *iface, GError *error, gpointer user_
+     nm_supplicant_interface_roam(iface, bssid);
+ }
+ 
++#ifdef WITH_WIFI_REAPPLY_TEST_HOLD
++/* Test builds only: if NMRUNDIR "/test-wifi-reapply-hold" exists, block for
++ * the number of milliseconds it contains (300 if it is empty or invalid)
++ * after the reapply was admitted and before the supplicant is updated. The
++ * reply to the reapply is sent after the update, as without the hold. */
++static void
++reapply_bssid_test_hold(NMDeviceWifi *self)
++{
++    gs_free char *contents = NULL;
++    gint64        msec;
++
++    if (!g_file_get_contents(NMRUNDIR "/test-wifi-reapply-hold", &contents, NULL, NULL))
++        return;
++
++    msec = _nm_utils_ascii_str_to_int64(nm_strstrip(contents), 10, 0, 10000, 300);
++    _LOGW(LOGD_WIFI, "reapply: test build: holding the BSSID reapply for %u ms", (guint) msec);
++    g_usleep(msec * 1000);
++}
++#endif
++
+ static void
+ reapply_bssid(NMDeviceWifi *self, NMConnection *con_old, NMConnection *con_new)
+ {
+@@ -3893,6 +3913,10 @@ reapply_bssid(NMDeviceWifi *self, NMConnection *con_old, NMConnection *con_new)
+         return;
+     }
+ 
++#ifdef WITH_WIFI_REAPPLY_TEST_HOLD
++    reapply_bssid_test_hold(self);
++#endif
++
+     _LOGD(LOGD_WIFI,
+           "reapply: setting the BSSID of the supplicant network to %s",
+           bssid_new ?: "any");

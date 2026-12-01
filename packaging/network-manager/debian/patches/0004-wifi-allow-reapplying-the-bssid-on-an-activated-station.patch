@@ -1,0 +1,715 @@
+Description: wifi: allow reapplying 802-11-wireless.bssid on an activated station
+ There is no way to move an active Wi-Fi connection to a chosen access
+ point of the same network without reactivating it. Reactivation drops
+ the addresses and the traffic, and the supplicant's own "Roam" method
+ is not reachable through NetworkManager. Locking the profile to a BSSID
+ and reactivating has the same problem.
+ .
+ Allow a reapply ("nmcli device modify", or "Reapply" on D-Bus) to change
+ "802-11-wireless.bssid" of an activated infrastructure connection.
+ Afterwards the connection behaves as if it had been activated with the
+ new BSSID, except that the background scanning choice made at
+ activation is not re-evaluated.
+ .
+ The change is accepted when the device is activated in infrastructure
+ mode and the new value
+  - is empty, or
+  - is the BSSID of the current access point, or
+  - is the BSSID of a known, not fake, access point that is compatible
+    with the connection as it would be after the reapply, and the
+    supplicant is connected.
+ Otherwise the reapply fails with "IncompatibleConnection" and nothing
+ changes, as for every other setting that cannot be reapplied. The
+ check runs against the proposed connection because the applied one
+ rejects every access point but the one it is locked to.
+ .
+ When a reapply changes the BSSID, NetworkManager sets the "bssid" of
+ the supplicant network ("any" when it is removed). The call is sent
+ before the reapply returns, so a client that reads the supplicant
+ state after the reply sees its effect. Only when that call succeeds,
+ and the supplicant is connected to another access point, does
+ NetworkManager ask the supplicant to roam to the new one. A later
+ reapply of the BSSID and a deactivation cancel a pending roam, and the
+ roam is skipped if the device is no longer activated, the applied BSSID
+ or the supplicant network changed, or the supplicant is not connected.
+ A failure to set the BSSID is logged as a warning; the applied
+ connection then differs from what the supplicant uses until the
+ connection is reactivated.
+ .
+ A reapply that does not change the BSSID sends nothing to the
+ supplicant, so reapplying other properties behaves as before.
+ .
+ Everything else is the usual reapply behaviour: the version id of the
+ applied connection is bumped, its secrets are cleared and the
+ dispatcher runs the "reapply" action.
+ .
+ Written for upstream NetworkManager (main), not offered yet.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ src/core/devices/wifi/nm-device-wifi.c        | 262 +++++++++++++++++-
+ src/core/devices/wifi/nm-device-wifi.h        |   9 +
+ .../devices/wifi/tests/test-devices-wifi.c    | 246 ++++++++++++++++
+ src/libnm-core-impl/nm-setting-wireless.c     |   7 +
+ src/libnmc-setting/settings-docs.h.in         |   2 +-
+ .../gen-metadata-nm-settings-nmcli.xml.in     |   2 +-
+ 6 files changed, 519 insertions(+), 9 deletions(-)
+
+diff --git a/src/core/devices/wifi/nm-device-wifi.c b/src/core/devices/wifi/nm-device-wifi.c
+index d7bf19a..43f2d2f 100644
+--- a/src/core/devices/wifi/nm-device-wifi.c
++++ b/src/core/devices/wifi/nm-device-wifi.c
+@@ -85,6 +85,8 @@ typedef struct {
+ 
+     GCancellable *scan_request_cancellable;
+ 
++    GCancellable *reapply_bssid_cancellable;
++
+     GSource *scan_request_delay_source;
+     GSource *roam_supplicant_wait_source;
+ 
+@@ -667,6 +669,7 @@ supplicant_interface_release(NMDeviceWifi *self)
+     nm_clear_g_source_inst(&priv->scan_kickoff_timeout_source);
+     nm_clear_g_source_inst(&priv->scan_request_delay_source);
+     nm_clear_g_cancellable(&priv->scan_request_cancellable);
++    nm_clear_g_cancellable(&priv->reapply_bssid_cancellable);
+ 
+     _scan_request_ssids_remove_all(priv, 0, 0);
+ 
+@@ -947,6 +950,7 @@ deactivate(NMDevice *device)
+     nm_clear_g_source(&priv->periodic_update_id);
+     nm_clear_g_source_inst(&priv->roam_supplicant_wait_source);
+ 
++    nm_clear_g_cancellable(&priv->reapply_bssid_cancellable);
+     cleanup_association_attempt(self, TRUE);
+ 
+     priv->rate = 0;
+@@ -3643,6 +3647,110 @@ get_guessed_metered(NMDevice *device)
+     return priv->current_ap && nm_wifi_ap_get_metered(priv->current_ap);
+ }
+ 
++/**
++ * nm_device_wifi_check_reapply_bssid:
++ * @device_state: the state of the device
++ * @supplicant_completed: whether the supplicant interface is in the
++ *   "completed" state
++ * @current_ap: (nullable): the access point the device is associated with
++ * @aps_lst_head: the access points the device knows
++ * @applied: the applied connection
++ * @s_new: the proposed wireless setting
++ * @error: return location for the error
++ *
++ * Checks whether a reapply that changes 802-11-wireless.bssid to the value in
++ * @s_new can be accepted. That is only possible on an activated infrastructure
++ * connection. Removing the BSSID, or setting it to the current access point, is
++ * always accepted. Any other BSSID must belong to a known access point that is
++ * compatible with the connection as it would be after the reapply, and the
++ * supplicant must be connected.
++ *
++ * Returns: %TRUE if the change can be reapplied.
++ */
++gboolean
++nm_device_wifi_check_reapply_bssid(NMDeviceState      device_state,
++                                   gboolean           supplicant_completed,
++                                   NMWifiAP          *current_ap,
++                                   const CList       *aps_lst_head,
++                                   NMConnection      *applied,
++                                   NMSettingWireless *s_new,
++                                   GError           **error)
++{
++    gs_unref_object NMConnection *proposed = NULL;
++    const char                   *mode;
++    const char                   *bssid;
++    NMWifiAP                     *ap;
++    NMWifiAP                     *target = NULL;
++
++    g_return_val_if_fail(NM_IS_CONNECTION(applied), FALSE);
++    g_return_val_if_fail(NM_IS_SETTING_WIRELESS(s_new), FALSE);
++
++    mode = nm_setting_wireless_get_mode(s_new);
++    if (device_state != NM_DEVICE_STATE_ACTIVATED
++        || !NM_IN_STRSET(mode, NULL, NM_SETTING_WIRELESS_MODE_INFRA)) {
++        g_set_error_literal(error,
++                            NM_DEVICE_ERROR,
++                            NM_DEVICE_ERROR_INCOMPATIBLE_CONNECTION,
++                            "Can't reapply changes to '" NM_SETTING_WIRELESS_SETTING_NAME
++                            "." NM_SETTING_WIRELESS_BSSID
++                            "' unless an infrastructure connection is activated");
++        return FALSE;
++    }
++
++    bssid = nm_setting_wireless_get_bssid(s_new);
++    if (!bssid)
++        return TRUE;
++
++    if (current_ap && nm_utils_hwaddr_matches(nm_wifi_ap_get_address(current_ap), -1, bssid, -1))
++        return TRUE;
++
++    if (!supplicant_completed) {
++        g_set_error_literal(error,
++                            NM_DEVICE_ERROR,
++                            NM_DEVICE_ERROR_INCOMPATIBLE_CONNECTION,
++                            "Can't reapply changes to '" NM_SETTING_WIRELESS_SETTING_NAME
++                            "." NM_SETTING_WIRELESS_BSSID "' while not associated");
++        return FALSE;
++    }
++
++    c_list_for_each_entry (ap, aps_lst_head, aps_lst) {
++        const char *address = nm_wifi_ap_get_address(ap);
++
++        if (!nm_wifi_ap_get_fake(ap) && address
++            && nm_utils_hwaddr_matches(address, -1, bssid, -1)) {
++            target = ap;
++            break;
++        }
++    }
++    if (!target) {
++        g_set_error(error,
++                    NM_DEVICE_ERROR,
++                    NM_DEVICE_ERROR_INCOMPATIBLE_CONNECTION,
++                    "Can't reapply changes to '" NM_SETTING_WIRELESS_SETTING_NAME
++                    "." NM_SETTING_WIRELESS_BSSID "': access point %s is not known",
++                    bssid);
++        return FALSE;
++    }
++
++    /* The applied connection rejects every access point but the one it is
++     * locked to. Check the target against the connection as it would be after
++     * the reapply. */
++    proposed = nm_simple_connection_new_clone(applied);
++    nm_connection_add_setting(proposed, nm_setting_duplicate(NM_SETTING(s_new)));
++    if (!nm_wifi_ap_check_compatible(target, proposed)) {
++        g_set_error(error,
++                    NM_DEVICE_ERROR,
++                    NM_DEVICE_ERROR_INCOMPATIBLE_CONNECTION,
++                    "Can't reapply changes to '" NM_SETTING_WIRELESS_SETTING_NAME
++                    "." NM_SETTING_WIRELESS_BSSID
++                    "': access point %s is not compatible with the connection",
++                    bssid);
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
+ static gboolean
+ can_reapply_change(NMDevice   *device,
+                    const char *setting_name,
+@@ -3655,19 +3763,157 @@ can_reapply_change(NMDevice   *device,
+ 
+     /* Only handle wireless setting here, delegate other settings to parent class */
+     if (nm_streq(setting_name, NM_SETTING_WIRELESS_SETTING_NAME)) {
+-        return nm_device_hash_check_invalid_keys(
+-            diffs,
+-            NM_SETTING_WIRELESS_SETTING_NAME,
+-            error,
+-            NM_SETTING_WIRELESS_SEEN_BSSIDS, /* ignored */
+-            NM_SETTING_WIRELESS_MTU,         /* reapplied with IP config */
+-            NM_SETTING_WIRELESS_WAKE_ON_WLAN);
++        NMDeviceWifiPrivate *priv = NM_DEVICE_WIFI_GET_PRIVATE(device);
++
++        if (!nm_device_hash_check_invalid_keys(
++                diffs,
++                NM_SETTING_WIRELESS_SETTING_NAME,
++                error,
++                NM_SETTING_WIRELESS_SEEN_BSSIDS, /* ignored */
++                NM_SETTING_WIRELESS_MTU,         /* reapplied with IP config */
++                NM_SETTING_WIRELESS_WAKE_ON_WLAN,
++                NM_SETTING_WIRELESS_BSSID))
++            return FALSE;
++
++        if (!diffs || !g_hash_table_contains(diffs, NM_SETTING_WIRELESS_BSSID))
++            return TRUE;
++
++        return nm_device_wifi_check_reapply_bssid(
++            nm_device_get_state(device),
++            priv->sup_iface
++                && nm_supplicant_interface_get_state(priv->sup_iface)
++                       == NM_SUPPLICANT_INTERFACE_STATE_COMPLETED,
++            priv->current_ap,
++            &priv->aps_lst_head,
++            nm_device_get_applied_connection(device),
++            NM_SETTING_WIRELESS(s_new),
++            error);
+     }
+ 
+     device_class = NM_DEVICE_CLASS(nm_device_wifi_parent_class);
+     return device_class->can_reapply_change(device, setting_name, s_old, s_new, diffs, error);
+ }
+ 
++typedef struct {
++    NMDeviceWifi *self;
++    char         *bssid;
++    char         *net_path;
++} ReapplyBssidData;
++
++static void
++reapply_bssid_set_cb(NMSupplicantInterface *iface, GError *error, gpointer user_data)
++{
++    gs_free ReapplyBssidData     *data     = user_data;
++    gs_unref_object NMDeviceWifi *self     = data->self;
++    gs_free char                 *bssid    = data->bssid;
++    gs_free char                 *net_path = data->net_path;
++    NMDeviceWifiPrivate          *priv;
++    NMSettingWireless            *s_wifi;
++
++    if (nm_utils_error_is_cancelled(error))
++        return;
++
++    priv = NM_DEVICE_WIFI_GET_PRIVATE(self);
++    g_clear_object(&priv->reapply_bssid_cancellable);
++
++    if (error) {
++        _LOGW(LOGD_WIFI,
++              "reapply: failed to set the BSSID of the supplicant network to %s: %s",
++              bssid ?: "any",
++              error->message);
++        return;
++    }
++
++    _LOGD(LOGD_WIFI, "reapply: BSSID of the supplicant network set to %s", bssid ?: "any");
++
++    if (!bssid)
++        return;
++
++    /* Only roam if nothing changed since the BSSID was written: the device is
++     * still activated on the same supplicant network, the applied BSSID is still
++     * the one written, and the supplicant is connected to another BSS. */
++    if (nm_device_get_state(NM_DEVICE(self)) != NM_DEVICE_STATE_ACTIVATED
++        || priv->sup_iface != iface
++        || !nm_streq0(nm_supplicant_interface_get_network_path(iface), net_path))
++        return;
++
++    s_wifi = nm_device_get_applied_setting(NM_DEVICE(self), NM_TYPE_SETTING_WIRELESS);
++    if (!s_wifi || !nm_setting_wireless_get_bssid(s_wifi)
++        || !nm_utils_hwaddr_matches(nm_setting_wireless_get_bssid(s_wifi), -1, bssid, -1))
++        return;
++
++    if (nm_supplicant_interface_get_state(iface) != NM_SUPPLICANT_INTERFACE_STATE_COMPLETED) {
++        _LOGD(LOGD_WIFI, "reapply: not roaming to %s, the supplicant is not connected", bssid);
++        return;
++    }
++
++    if (priv->current_ap
++        && nm_utils_hwaddr_matches(nm_wifi_ap_get_address(priv->current_ap), -1, bssid, -1))
++        return;
++
++    _LOGD(LOGD_WIFI, "reapply: roaming to %s", bssid);
++    nm_supplicant_interface_roam(iface, bssid);
++}
++
++static void
++reapply_bssid(NMDeviceWifi *self, NMConnection *con_old, NMConnection *con_new)
++{
++    NMDeviceWifiPrivate *priv = NM_DEVICE_WIFI_GET_PRIVATE(self);
++    NMSettingWireless   *s_old;
++    NMSettingWireless   *s_new;
++    const char          *bssid_old;
++    const char          *bssid_new;
++    const char          *net_path;
++    ReapplyBssidData    *data;
++
++    if (con_old == con_new)
++        return;
++
++    s_old     = nm_connection_get_setting_wireless(con_old);
++    s_new     = nm_connection_get_setting_wireless(con_new);
++    bssid_old = s_old ? nm_setting_wireless_get_bssid(s_old) : NULL;
++    bssid_new = s_new ? nm_setting_wireless_get_bssid(s_new) : NULL;
++
++    /* Only a change of the BSSID is passed to the supplicant. */
++    if (!bssid_old && !bssid_new)
++        return;
++    if (bssid_old && bssid_new && nm_utils_hwaddr_matches(bssid_old, -1, bssid_new, -1))
++        return;
++
++    /* A newer BSSID replaces a pending one; its roam must not happen. */
++    nm_clear_g_cancellable(&priv->reapply_bssid_cancellable);
++
++    if (nm_device_get_state(NM_DEVICE(self)) != NM_DEVICE_STATE_ACTIVATED || !priv->sup_iface
++        || priv->mode != _NM_802_11_MODE_INFRA)
++        return;
++
++    net_path = nm_supplicant_interface_get_network_path(priv->sup_iface);
++    if (!net_path) {
++        _LOGW(LOGD_WIFI, "reapply: no supplicant network to set the BSSID on");
++        return;
++    }
++
++    _LOGD(LOGD_WIFI,
++          "reapply: setting the BSSID of the supplicant network to %s",
++          bssid_new ?: "any");
++
++    priv->reapply_bssid_cancellable = g_cancellable_new();
++
++    data  = g_new(ReapplyBssidData, 1);
++    *data = (ReapplyBssidData) {
++        .self     = g_object_ref(self),
++        .bssid    = g_strdup(bssid_new),
++        .net_path = g_strdup(net_path),
++    };
++
++    if (!nm_supplicant_interface_set_network_bssid(priv->sup_iface,
++                                                   bssid_new,
++                                                   priv->reapply_bssid_cancellable,
++                                                   reapply_bssid_set_cb,
++                                                   data))
++        nm_assert_not_reached();
++}
++
+ static void
+ reapply_connection(NMDevice *device, NMConnection *con_old, NMConnection *con_new)
+ {
+@@ -3678,6 +3924,8 @@ reapply_connection(NMDevice *device, NMConnection *con_old, NMConnection *con_ne
+ 
+     _LOGD(LOGD_DEVICE, "reapplying wireless settings");
+ 
++    reapply_bssid(self, con_old, con_new);
++
+     if (state >= NM_DEVICE_STATE_CONFIG && !wake_on_wlan_enable(self))
+         _LOGW(LOGD_DEVICE | LOGD_WIFI, "Cannot configure WoWLAN.");
+ }
+diff --git a/src/core/devices/wifi/nm-device-wifi.h b/src/core/devices/wifi/nm-device-wifi.h
+index 17893a1..19d5a0d 100644
+--- a/src/core/devices/wifi/nm-device-wifi.h
++++ b/src/core/devices/wifi/nm-device-wifi.h
+@@ -8,6 +8,7 @@
+ #define __NETWORKMANAGER_DEVICE_WIFI_H__
+ 
+ #include "devices/nm-device.h"
++#include "nm-wifi-ap.h"
+ 
+ #define NM_TYPE_DEVICE_WIFI (nm_device_wifi_get_type())
+ #define NM_DEVICE_WIFI(obj) \
+@@ -50,4 +51,12 @@ void nm_device_wifi_scanning_prohibited_track(NMDeviceWifi *self,
+                                               gpointer      tag,
+                                               gboolean      temporarily_prohibited);
+ 
++gboolean nm_device_wifi_check_reapply_bssid(NMDeviceState      device_state,
++                                            gboolean           supplicant_completed,
++                                            NMWifiAP          *current_ap,
++                                            const CList       *aps_lst_head,
++                                            NMConnection      *applied,
++                                            NMSettingWireless *s_new,
++                                            GError           **error);
++
+ #endif /* __NETWORKMANAGER_DEVICE_WIFI_H__ */
+diff --git a/src/core/devices/wifi/tests/test-devices-wifi.c b/src/core/devices/wifi/tests/test-devices-wifi.c
+index a52696e..92c8ef0 100644
+--- a/src/core/devices/wifi/tests/test-devices-wifi.c
++++ b/src/core/devices/wifi/tests/test-devices-wifi.c
+@@ -5,8 +5,13 @@
+ 
+ #include "src/core/nm-default-daemon.h"
+ 
++#include <linux/if_ether.h>
++
++#include "libnm-glib-aux/nm-ref-string.h"
+ #include "devices/wifi/nm-wifi-utils.h"
++#include "devices/wifi/nm-wifi-ap.h"
+ #include "devices/wifi/nm-device-wifi.h"
++#include "supplicant/nm-supplicant-types.h"
+ #include "libnm-core-intern/nm-core-internal.h"
+ 
+ #include "nm-test-utils-core.h"
+@@ -257,6 +262,246 @@ test_lock_bssid(void)
+ 
+ /*****************************************************************************/
+ 
++static NMWifiAP *
++_reapply_bssid_ap_new(CList      *aps_lst_head,
++                      const char *ssid,
++                      const char *bssid,
++                      gboolean    secured,
++                      gboolean    fake)
++{
++    nm_auto_ref_string NMRefString *bss_path = NULL;
++    gs_unref_bytes GBytes          *ssid_b   = NULL;
++    gs_free char                   *path     = NULL;
++    static guint                    count    = 0;
++    NMSupplicantBssInfo             bss_info;
++    NMWifiAP                       *ap;
++
++    path     = g_strdup_printf("/fi/w1/wpa_supplicant1/Interfaces/0/BSSs/%u", count++);
++    bss_path = nm_ref_string_new(path);
++    ssid_b   = g_bytes_new(ssid, strlen(ssid));
++
++    bss_info = (NMSupplicantBssInfo) {
++        .bss_path       = bss_path,
++        .ssid           = ssid_b,
++        .frequency      = 2412,
++        .signal_percent = 70,
++        .mode           = _NM_802_11_MODE_INFRA,
++        .bssid_valid    = TRUE,
++        .ap_flags       = secured ? NM_802_11_AP_FLAGS_PRIVACY : NM_802_11_AP_FLAGS_NONE,
++        .rsn_flags      = secured ? (NM_802_11_AP_SEC_PAIR_CCMP | NM_802_11_AP_SEC_GROUP_CCMP
++                                     | NM_802_11_AP_SEC_KEY_MGMT_PSK)
++                                  : NM_802_11_AP_SEC_NONE,
++    };
++    g_assert(nm_utils_hwaddr_aton(bssid, &bss_info.bssid, ETH_ALEN));
++
++    ap = nm_wifi_ap_new_from_properties(&bss_info);
++    g_assert(ap);
++    if (fake)
++        nm_wifi_ap_set_fake(ap, TRUE);
++    c_list_link_tail(aps_lst_head, &ap->aps_lst);
++    return ap;
++}
++
++static gboolean
++_reapply_bssid_check(NMDeviceState state,
++                     gboolean      supplicant_completed,
++                     NMWifiAP     *current_ap,
++                     const CList  *aps_lst_head,
++                     NMConnection *applied,
++                     const char   *mode,
++                     const char   *bssid)
++{
++    gs_unref_object NMSettingWireless *s_new = NULL;
++    gs_free_error GError              *error = NULL;
++    gboolean                           success;
++
++    s_new = NM_SETTING_WIRELESS(
++        nm_setting_duplicate(NM_SETTING(nm_connection_get_setting_wireless(applied))));
++    g_object_set(s_new, NM_SETTING_WIRELESS_BSSID, bssid, NM_SETTING_WIRELESS_MODE, mode, NULL);
++
++    success = nm_device_wifi_check_reapply_bssid(state,
++                                                 supplicant_completed,
++                                                 current_ap,
++                                                 aps_lst_head,
++                                                 applied,
++                                                 s_new,
++                                                 &error);
++    if (success)
++        g_assert_no_error(error);
++    else
++        g_assert_error(error, NM_DEVICE_ERROR, NM_DEVICE_ERROR_INCOMPATIBLE_CONNECTION);
++    return success;
++}
++
++static void
++test_reapply_bssid(void)
++{
++    const char *ssid          = "blahblah";
++    const char *bssid_current = "02:00:00:00:00:01";
++    const char *bssid_other   = "02:00:00:00:00:02";
++    const char *bssid_ssid    = "02:00:00:00:00:03";
++    const char *bssid_secured = "02:00:00:00:00:04";
++    const char *bssid_fake    = "02:00:00:00:00:05";
++    const char *bssid_unknown = "02:00:00:00:00:06";
++    const char *infra         = NM_SETTING_WIRELESS_MODE_INFRA;
++    CList       aps           = C_LIST_INIT(aps);
++    NMWifiAP   *current;
++    NMWifiAP   *ap;
++    NMWifiAP   *ap_safe;
++    guint       i;
++
++    current = _reapply_bssid_ap_new(&aps, ssid, bssid_current, FALSE, FALSE);
++    _reapply_bssid_ap_new(&aps, ssid, bssid_other, FALSE, FALSE);
++    _reapply_bssid_ap_new(&aps, "another-ssid", bssid_ssid, FALSE, FALSE);
++    _reapply_bssid_ap_new(&aps, ssid, bssid_secured, TRUE, FALSE);
++    _reapply_bssid_ap_new(&aps, ssid, bssid_fake, FALSE, TRUE);
++
++    /* Applied without a BSSID, and locked to the current access point. The
++     * target is checked against the proposed connection, so the lock in the
++     * applied connection does not reject it. */
++    for (i = 0; i < 2; i++) {
++        gs_unref_object NMConnection *applied =
++            create_basic(ssid, i == 0 ? NULL : bssid_current, _NM_802_11_MODE_INFRA);
++
++        /* Accepted. */
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      TRUE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      infra,
++                                      bssid_other));
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      TRUE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      NULL,
++                                      bssid_other));
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      TRUE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      infra,
++                                      bssid_current));
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      TRUE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      infra,
++                                      NULL));
++
++        /* Unset, or the current access point, is accepted while the
++         * supplicant is not connected; another access point is not. */
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      FALSE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      infra,
++                                      NULL));
++        g_assert(_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                      FALSE,
++                                      current,
++                                      &aps,
++                                      applied,
++                                      infra,
++                                      bssid_current));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       FALSE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_other));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       FALSE,
++                                       NULL,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_current));
++
++        /* Only on an activated device. */
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_CONFIG,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_other));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_IP_CONFIG,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       NULL));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_DEACTIVATING,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_current));
++
++        /* Only in infrastructure mode. */
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       NM_SETTING_WIRELESS_MODE_ADHOC,
++                                       NULL));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       NM_SETTING_WIRELESS_MODE_AP,
++                                       bssid_current));
++
++        /* Unknown, fake and incompatible access points. */
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_unknown));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_fake));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_ssid));
++        g_assert(!_reapply_bssid_check(NM_DEVICE_STATE_ACTIVATED,
++                                       TRUE,
++                                       current,
++                                       &aps,
++                                       applied,
++                                       infra,
++                                       bssid_secured));
++    }
++
++    c_list_for_each_entry_safe (ap, ap_safe, &aps, aps_lst) {
++        c_list_unlink(&ap->aps_lst);
++        g_object_unref(ap);
++    }
++}
++
++/*****************************************************************************/
++
+ static void
+ test_open_ap_empty_connection(void)
+ {
+@@ -1469,6 +1714,7 @@ main(int argc, char **argv)
+     nmtst_init_assert_logging(&argc, &argv, "INFO", "DEFAULT");
+ 
+     g_test_add_func("/wifi/lock_bssid", test_lock_bssid);
++    g_test_add_func("/wifi/reapply_bssid", test_reapply_bssid);
+ 
+     /* Open AP tests; make sure that connections to be completed that have
+      * various security-related settings already set cause the completion
+diff --git a/src/libnm-core-impl/nm-setting-wireless.c b/src/libnm-core-impl/nm-setting-wireless.c
+index be08fa8..3b4ff88 100644
+--- a/src/libnm-core-impl/nm-setting-wireless.c
++++ b/src/libnm-core-impl/nm-setting-wireless.c
+@@ -1700,6 +1700,13 @@ nm_setting_wireless_class_init(NMSettingWirelessClass *klass)
+      * Locking a client profile to a certain BSSID will prevent roaming and also
+      * disable background scanning. That can be useful, if there is only one access
+      * point for the SSID.
++     *
++     * On an activated infrastructure connection, the BSSID can be changed with
++     * a reapply. Afterwards the connection behaves as if it had been activated
++     * with the new BSSID, except that the background scanning choice made at
++     * activation is kept. Setting the BSSID of another known access point that
++     * is compatible with the connection makes the device roam to it; removing
++     * the BSSID lets the device roam freely again.
+      **/
+     /* ---ifcfg-rh---
+      * property: bssid
+diff --git a/src/libnmc-setting/settings-docs.h.in b/src/libnmc-setting/settings-docs.h.in
+index 3bae49b..f70b31c 100644
+--- a/src/libnmc-setting/settings-docs.h.in
++++ b/src/libnmc-setting/settings-docs.h.in
+@@ -444,7 +444,7 @@
+ #define DESCRIBE_DOC_NM_SETTING_WIREGUARD_PRIVATE_KEY_FLAGS N_("Flags indicating how to handle the \"private-key\" property.")
+ #define DESCRIBE_DOC_NM_SETTING_WIRELESS_AP_ISOLATION N_("Configures AP isolation, which prevents communication between wireless devices connected to this AP. This property can be set to a value different from \"default\" (-1) only when the interface is configured in AP mode. If set to \"true\" (1), devices are not able to communicate with each other. This increases security because it protects devices against attacks from other clients in the network. At the same time, it prevents devices to access resources on the same wireless networks as file shares, printers, etc. If set to \"false\" (0), devices can talk to each other. When set to \"default\" (-1), the global default is used; in case the global default is unspecified it is assumed to be \"false\" (0).")
+ #define DESCRIBE_DOC_NM_SETTING_WIRELESS_BAND N_("802.11 frequency band of the network.  One of \"a\" for 5GHz 802.11a or \"bg\" for 2.4GHz 802.11.  This will lock associations to the Wi-Fi network to the specific band, i.e. if \"a\" is specified, the device will not associate with the same network in the 2.4GHz band even if the network's settings are compatible.  This setting depends on specific driver capability and may not work with all drivers.")
+-#define DESCRIBE_DOC_NM_SETTING_WIRELESS_BSSID N_("If specified, directs the device to only associate with the given access point.  This capability is highly driver dependent and not supported by all devices.  Note: this property does not control the BSSID used when creating an Ad-Hoc network and is unlikely to in the future. Locking a client profile to a certain BSSID will prevent roaming and also disable background scanning. That can be useful, if there is only one access point for the SSID.")
++#define DESCRIBE_DOC_NM_SETTING_WIRELESS_BSSID N_("If specified, directs the device to only associate with the given access point.  This capability is highly driver dependent and not supported by all devices.  Note: this property does not control the BSSID used when creating an Ad-Hoc network and is unlikely to in the future. Locking a client profile to a certain BSSID will prevent roaming and also disable background scanning. That can be useful, if there is only one access point for the SSID. On an activated infrastructure connection, the BSSID can be changed with a reapply. Afterwards the connection behaves as if it had been activated with the new BSSID, except that the background scanning choice made at activation is kept. Setting the BSSID of another known access point that is compatible with the connection makes the device roam to it; removing the BSSID lets the device roam freely again.")
+ #define DESCRIBE_DOC_NM_SETTING_WIRELESS_CHANNEL N_("Wireless channel to use for the Wi-Fi connection.  The device will only join (or create for Ad-Hoc networks) a Wi-Fi network on the specified channel.  Because channel numbers overlap between bands, this property also requires the \"band\" property to be set.")
+ #define DESCRIBE_DOC_NM_SETTING_WIRELESS_CHANNEL_WIDTH N_("Specifies width of the wireless channel in Access Point (AP) mode. When set to \"auto\" (0) (the default), the channel width is automatically determined. At the moment, this means that the safest (smallest) width is chosen. If the value is not \"auto\" (0), then the 'channel' property must also be set. When using the 2.4GHz band, the width can be at most 40MHz. This property can be set to a value different from \"auto\" (0) only when the interface is configured in AP mode.")
+ #define DESCRIBE_DOC_NM_SETTING_WIRELESS_CLONED_MAC_ADDRESS N_("If specified, request that the device use this MAC address instead. This is known as MAC cloning or spoofing. Beside explicitly specifying a MAC address, the special values \"preserve\", \"permanent\", \"random\", \"stable\" and \"stable-ssid\" are supported. \"preserve\" means not to touch the MAC address on activation. \"permanent\" means to use the permanent hardware address of the device. \"random\" creates a random MAC address on each connect. \"stable\" creates a hashed MAC address based on connection.stable-id and a machine dependent key. \"stable-ssid\" creates a hashed MAC address based on the SSID, the same as setting the stable-id to \"${NETWORK_SSID}\". If unspecified, the value can be overwritten via global defaults, see manual of NetworkManager.conf. If still unspecified, it defaults to \"preserve\" (older versions of NetworkManager may use a different default value). On D-Bus, this field is expressed as \"assigned-mac-address\" or the deprecated \"cloned-mac-address\".")
+diff --git a/src/nmcli/gen-metadata-nm-settings-nmcli.xml.in b/src/nmcli/gen-metadata-nm-settings-nmcli.xml.in
+index 77e6c42..3ff1210 100644
+--- a/src/nmcli/gen-metadata-nm-settings-nmcli.xml.in
++++ b/src/nmcli/gen-metadata-nm-settings-nmcli.xml.in
+@@ -41,7 +41,7 @@
+                   format="integer"
+                   values="0 - 4294967295" />
+         <property name="bssid"
+-                  nmcli-description="If specified, directs the device to only associate with the given access point.  This capability is highly driver dependent and not supported by all devices.  Note: this property does not control the BSSID used when creating an Ad-Hoc network and is unlikely to in the future. Locking a client profile to a certain BSSID will prevent roaming and also disable background scanning. That can be useful, if there is only one access point for the SSID."
++                  nmcli-description="If specified, directs the device to only associate with the given access point.  This capability is highly driver dependent and not supported by all devices.  Note: this property does not control the BSSID used when creating an Ad-Hoc network and is unlikely to in the future. Locking a client profile to a certain BSSID will prevent roaming and also disable background scanning. That can be useful, if there is only one access point for the SSID. On an activated infrastructure connection, the BSSID can be changed with a reapply. Afterwards the connection behaves as if it had been activated with the new BSSID, except that the background scanning choice made at activation is kept. Setting the BSSID of another known access point that is compatible with the connection makes the device roam to it; removing the BSSID lets the device roam freely again."
+                   format="MAC address" />
+         <property name="mac-address"
+                   alias="mac"

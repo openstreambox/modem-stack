@@ -1,0 +1,32 @@
+Description: wifi: use gint64 for the last-seen timestamp of an access point
+ nm_wifi_ap_set_last_seen() takes the timestamp as gint32, while the
+ supplicant reports it as gint64 and the access point stores it as
+ gint64. The value is a millisecond timestamp of NetworkManager's
+ monotonic clock, so after about 24 days of uptime it no longer fits
+ and is truncated. "LastSeen" and the last-seen age in the logs are
+ then wrong.
+ .
+ Take the parameter as gint64.
+ .
+ Written for upstream NetworkManager (main), not offered yet.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other
+Forwarded: no
+Last-Update: 2026-12-01
+---
+ src/core/devices/wifi/nm-wifi-ap.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/core/devices/wifi/nm-wifi-ap.c b/src/core/devices/wifi/nm-wifi-ap.c
+index ceb954b..810047f 100644
+--- a/src/core/devices/wifi/nm-wifi-ap.c
++++ b/src/core/devices/wifi/nm-wifi-ap.c
+@@ -355,7 +355,7 @@ nm_wifi_ap_get_flags(const NMWifiAP *ap)
+ }
+ 
+ static gboolean
+-nm_wifi_ap_set_last_seen(NMWifiAP *ap, gint32 last_seen_msec)
++nm_wifi_ap_set_last_seen(NMWifiAP *ap, gint64 last_seen_msec)
+ {
+     NMWifiAPPrivate *priv = NM_WIFI_AP_GET_PRIVATE(ap);
+ 
