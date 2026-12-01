@@ -8,6 +8,8 @@ CREG_PATCH="$HERE/../ModemManager/debian/patches/$CREG_PATCH_NAME"
 SERIES="$HERE/../ModemManager/debian/patches/series"
 REATTACH_PATCH_NAME="0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch"
 REATTACH_PATCH="$HERE/../ModemManager/debian/patches/$REATTACH_PATCH_NAME"
+RESTART_PATCH_NAME="0006-fm350gl-disable-and-enable-once-when-the-radio-stays-off.patch"
+RESTART_PATCH="$HERE/../ModemManager/debian/patches/$RESTART_PATCH_NAME"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -111,6 +113,43 @@ for t in test_attach_refusal_from_modem_reply test_reattach_never_drops_a_connec
 	grep -Fq "$t);" "$REATTACH_PATCH" || fail "radio-cycle patch lost its test $t"
 done
 
+grep -Fxq "$RESTART_PATCH_NAME" "$SERIES" ||
+	fail 'series lost the restart that powers the FM350 radio up when it stays off after the cycle'
+[ -f "$RESTART_PATCH" ] || fail "missing $RESTART_PATCH_NAME"
+restart_line=$(grep -Fxn "$RESTART_PATCH_NAME" "$SERIES" | cut -d: -f1)
+[ "$restart_line" -gt "$reattach_line" ] ||
+	fail "$RESTART_PATCH_NAME must apply after $REATTACH_PATCH_NAME"
+# One restart between successful activations, reset by one.
+grep -Fq '+#define MM_FM350GL_REATTACH_MAX_RESTARTS  1' "$RESTART_PATCH" ||
+	fail 'FM350 restart cap is no longer 1'
+grep -Fq '+    self->reattach_restarts = 0;' "$RESTART_PATCH" ||
+	fail 'FM350 restart count is no longer reset by a successful activation'
+# The cycle still releases its lock (27 s bound); the restart takes it again and runs
+# ModemManager's own disable and enable on the held lock, never a raw command or a re-probe.
+grep -Fq '+                                  "fm350gl modem restart",' "$RESTART_PATCH" ||
+	fail 'FM350 restart no longer takes the modem operation lock'
+for op in disable enable; do
+	grep -A1 -F "+    mm_base_modem_$op (MM_BASE_MODEM (self)," "$RESTART_PATCH" |
+		grep -Fq 'MM_BASE_MODEM_OPERATION_LOCK_ALREADY_ACQUIRED' ||
+		fail "FM350 restart no longer runs the $op on the lock it holds"
+done
+# Any disable since the cycle cancels the restart, also when a failed Bearer.Connect lifted the
+# state back to enabled.
+grep -Fq '+    base_modem_class->disable = modem_disable;' "$RESTART_PATCH" ||
+	fail 'FM350 restart no longer notices a disable made since the cycle'
+grep -Fq '+                                           !self->reattach_disable_seen,' "$RESTART_PATCH" ||
+	fail 'FM350 restart no longer skips a modem disabled since the cycle'
+if grep -Fq '+    mm_base_modem_set_reprobe' "$RESTART_PATCH"; then
+	fail 'FM350 restart re-probes the modem, which can race an inhibition'
+fi
+if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$RESTART_PATCH"; then
+	fail 'FM350 restart restarts the module instead of the modem object'
+fi
+for t in test_restart_runs_once_when_enabled test_restart_never_after_a_disable \
+	test_restart_never_drops_a_connected_bearer test_power_state_from_cfun; do
+	grep -Fq "$t);" "$RESTART_PATCH" || fail "restart patch lost its test $t"
+done
+
 printf 'PASS: FM350 patch preserves the hardware-required Z0 first-enable override\n'
 
 printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression test\n'
@@ -118,3 +157,5 @@ printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression
 printf 'PASS: series keeps the two-digit AcT registration fix, its replay and collision tests\n'
 
 printf 'PASS: series keeps the bounded radio cycle after CME 5847 on the attach context, and its tests\n'
+
+printf 'PASS: series keeps the one-time disable and enable when the radio stays off, and its tests\n'

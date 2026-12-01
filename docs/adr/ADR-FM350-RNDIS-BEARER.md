@@ -267,11 +267,9 @@ Why the plugin does it, and how:
   5 s per command the lock is held for at most 27 s, so a disable queued behind it finishes
   within mmcli's default 30 s. If `+CFUN?` still doesn't read 1, the plugin publishes the
   power state it observed (low on `+CFUN: 4`, off on 0, unknown when it couldn't read it) and
-  stops. The modem then stays without radio until it is disabled and enabled again (an
-  enabled modem ignores Enable and refuses SetPowerState) or the module restarts: the same
-  end state as without the patch, no data, and only after two failed `+CFUN=1` in a row.
-  There's no retry loop of its own: one running outside the lock could undo a later disable
-  or power-down. On the bench `+CFUN=1` always succeeded at the first try, and the whole
+  releases the lock. An enabled modem ignores Enable and refuses SetPowerState, so patch
+  `0006` then disables and enables the modem once (below). There's no retry loop of its own:
+  one running outside the lock could undo a later disable or power-down. On the bench `+CFUN=1` always succeeded at the first try, and the whole
   cycle (`+CFUN=4`, `+CFUN=1`, `+CFUN?`) answered within the same second in the
   ModemManager log, 3 of 3, well inside the 5 s per command. There is
   no re-probe, which could race an inhibition. Everything stops once the modem is being
@@ -297,6 +295,60 @@ that the cycle is `+CFUN=4`/`+CFUN=1`, never a module restart.
 
 Not measured yet: a build with this patch on hardware; firmware `29.18.01`; refusals on US
 networks with a correct APN, where 5847 has also been seen.
+
+**When the radio stays off (patch `0006`, 2026-12-01).** With `0005` alone, two failed
+`+CFUN=1` after the cycle leave the modem enabled with the radio off, and nothing in
+ModemManager can leave that state: Enable on an enabled modem returns success without a
+command (`mm-broadband-modem.c` enable on `ENABLED`), and SetPowerState is refused outside
+the disabled and failed states. A disable alone would let the next enable power the radio
+up (`mm_iface_modem_set_power_state` reads `+CFUN?` and sends `+CFUN=1` when it isn't 1;
+disable sends no radio command in 1.24.2), but whether anything enables the modem again
+depends on the host. NetworkManager's `Simple.Connect` enables a disabled modem, so a profile
+with autoconnect recovers. A host that dials only registered modems, or a profile without
+autoconnect, never would.
+
+So the plugin enables it again itself:
+
+- After the second failed try it publishes the observed power state and releases the lock
+  as before, so the 27 s bound and the operations queued behind the cycle are unchanged.
+- 5 s later it takes the lock again (default priority) and checks: modem valid and at least
+  enabled, no bearer connected (a connecting one is waited for, 2 s at a time, at most ten
+  times), not being removed, and no disable since the cycle. The last is tracked by the
+  plugin's `disable` class method, because a failed `Bearer.Connect` on a disabled modem
+  lifts its state to enabled without an enable (the subsystem-state floor), and the
+  restart must not undo that disable. A successful activation meanwhile cancels it.
+- Under the lock it reads `+CFUN?`. On 1 it publishes on and stops. Otherwise it runs
+  `mm_base_modem_disable` and `mm_base_modem_enable`, both with
+  `MM_BASE_MODEM_OPERATION_LOCK_ALREADY_ACQUIRED`, as the core does for `Modem.Enable` and
+  for the disable after a low-power request (`mm-iface-modem.c`). Then `+CFUN?` must read 1.
+  If it doesn't, the observed state is published and the plugin stops: the modem stays
+  enabled without radio until a disable and enable or a module restart, the end state of
+  `0005`. If the enable fails, the modem stays disabled until the next enable.
+- One restart between successful activations; the count starts again with each modem
+  object. A disable or enable queued behind the restart waits for it (about 3 to 4 s in the
+  runs below).
+
+Evidence without hardware: the real 1.24.2 daemon with `0001`–`0006`, the fm350gl modem
+class created through ModemManager's test profile on a simulated AT port with fault
+injection, driven with `mmcli`. The harness lets a virtual port be a net port (the FM350
+bearer needs one); that change stays in the harness. Each run: enable, a connection refused
+with `+CME ERROR: 5847` on cid 0, the cycle, then what follows.
+
+| Run | Fault | Result |
+|---|---|---|
+| `0005` alone | `+CFUN=1` → ERROR twice | Enabled, unregistered, power state unknown. A user Enable returns success in 3 ms with no command; the next connection fails. |
+| restart | `+CFUN=1` → ERROR twice | Restart: `+CFUN?` 4, disable, enable (`+CFUN?` 4, `+CFUN=1`), `+CFUN?` 1; registered; the next connection succeeds. |
+| restart, slow module | `+CFUN=1` times out twice | Cycle lock held 12 s; restart as above; connected. |
+| restart fails | `+CFUN=1` → ERROR three times | After the restart `+CFUN?` reads 4; power state low, enabled, idle; no further restart. |
+| user disable in the gap | as above, `mmcli -d` 5 s after the refusal | Restart skipped ("the modem was disabled meanwhile"); a later `mmcli -e` powers the radio up. |
+| disable, then `Bearer.Connect` | as above, then a direct bearer connect | State floor lifts the modem to enabled; restart still skipped. |
+| user disable queued | `mmcli -d` while the restart holds the lock | The disable waits about 2 s, then runs; the restart finished first. |
+
+Unit tests cover the restart decision (enabled only, never with a connected bearer, waits
+for a connecting one, one restart) and the `+CFUN?` to power-state mapping.
+`test-fm350-patch-contract.sh` guards the series entry and order, the cap, the held-lock
+disable and enable, and the disable tracking. Not measured yet: the restart on a real
+FM350-GL, which needs a fault-injected `+CFUN=1` on the bench.
 
 ---
 
