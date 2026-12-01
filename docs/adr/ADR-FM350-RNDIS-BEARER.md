@@ -235,13 +235,14 @@ re-attach with the context as the failed attempt left it defined removes the con
 Why the plugin does it, and how:
 
 - ModemManager's own operations can't cycle the radio on this plugin. The generic modem
-  has no radio-off step (`modem_power_down`), and the plugin adds none. So, reading the
-  1.24.2 source, `mmcli --disable`/`--enable` never sends `+CFUN=4`, and
-  `--3gpp-set-initial-eps-bearer-settings` stops at its power-down step. On the bench a
-  disable/enable cleared the state once, right after the profile's APN had been changed,
-  and didn't on two other starts; a power-state low/on was refused (low) and didn't help. A host-side tool
-  would have to inhibit the modem to reach the AT port, which drops and re-probes it, and
-  that comes close to the re-enumeration that causes the state.
+  has no radio-off step (`modem_power_down`), and `0005` adds none (`0006` does, below, for
+  low-power requests only). So, reading the 1.24.2 source, `mmcli --disable`/`--enable`
+  never sends `+CFUN=4`, and `--3gpp-set-initial-eps-bearer-settings` stops at its
+  power-down step. On the bench a disable/enable cleared the state once, right after the
+  profile's APN had been changed, and didn't on two other starts; a power-state low/on was
+  refused (low) and didn't help. A host-side tool would have to inhibit the modem to reach
+  the AT port, which drops and re-probes it, and that comes close to the re-enumeration that
+  causes the state.
 - The radio can't go off during the failing attempt: when registration drops while a
   bearer is connecting, ModemManager force-disconnects it. So the attempt fails as before
   (the caller sees the same 5847), and 2 s later the modem takes its operation lock and
@@ -272,9 +273,9 @@ Why the plugin does it, and how:
   any disable; nothing runs outside the lock that could undo a later disable or power-down.
   On the bench `+CFUN=1` always succeeded at the first try, and the whole cycle (`+CFUN=4`,
   `+CFUN=1`, `+CFUN?`) answered within the same second in the ModemManager log, 3 of 3,
-  well inside the 5 s per command. There is no re-probe, which could race an inhibition. Everything stops once the modem is being
-  removed (its cancellable) or disposed, and the lock is always released. Each step is
-  logged at message level.
+  well inside the 5 s per command. There is no re-probe, which could race an inhibition.
+  Everything stops once the modem is being removed (its cancellable) or disposed, and the
+  lock is always released. Each step is logged at message level.
 - FCC lock: the radio-on is a plain `+CFUN=1`, as ModemManager's own power-up is for this
   plugin; the FCC unlock path isn't involved. On the bench unit the unlock state survived the
   cycle. The units this targets run with the FCC lock mode off (`AT+GTFCCLOCKMODE?` reads 0);
@@ -309,16 +310,25 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
 - 30 s, 2 min and 10 min after each failure it takes the lock again (default priority), sends
   one `+CFUN=1` and checks `+CFUN?`; each try holds the lock for at most 10 s. On 1 it
   publishes on and stops. At most three tries between successful activations; a successful
-  activation meanwhile cancels the next one.
+  activation meanwhile ends them, also one that lands while a try holds the lock.
 - Before each try it checks that the modem is valid, at least enabled, not being removed, and
   not disabled since the cycle. The last is tracked by the plugin's `disable` class method,
   because a failed `Bearer.Connect` on a disabled modem lifts its state to enabled without an
-  enable (the subsystem-state floor), and a try must not undo that disable. A low-power
-  request disables the modem through the same method.
+  enable (the subsystem-state floor), and a try must not undo that disable. The same method
+  drops a try that is still waiting, so it can't hold back a new cycle after the next
+  enable. A low-power request disables the modem through the same method.
 - A try drops nothing: no bearer can be connected while the radio is off, and `+CFUN=1` on a
   radio that is already on changes nothing.
 - After the last try the modem stays enabled without radio until a disable and enable or a
   module restart, the end state of `0005`.
+- The plugin gets a power-down step: `+CFUN=4` (15 s timeout), then `+CFUN?` must read 4,
+  otherwise the request fails. Without it SetPowerState(LOW) was refused whenever the radio
+  was on (the transition is unsupported unless the radio already reads low). NetworkManager's
+  WWAN-off disables the modem and then asks for low power, so it never turned the FM350 radio
+  off; and a radio-off queued behind a try that turned the radio on would have left it on.
+  Now low power, and with it WWAN-off, powers the radio down. It also lets
+  `--3gpp-set-initial-eps-bearer-settings` run its power-down and power-up around the
+  update. ModemManager's shutdown only disables and removes the modem, so it is unaffected.
 
 Two alternatives were tried in the harness below and rejected. A managed disable alone
 (`mm_base_modem_disable` on the held lock) lets the next enable power the radio up, but only
@@ -342,14 +352,18 @@ with `+CME ERROR: 5847` on cid 0, the cycle with both `+CFUN=1` failing, then:
 | later try 2 | try 1 fails too | 120 s after that `+CFUN=1` works; connected. |
 | slow module | both cycle tries time out | Cycle lock held 12 s; later try 1 recovers. |
 | all tries fail | every `+CFUN=1` answers ERROR | Tries at 30 s, 2 min and 10 min; then enabled, power state unknown (the failed command left nothing to read); nothing more. |
-| host disable | `mmcli -d` 1 s after the cycle | Disabled; no `+CFUN=1` afterwards; the try stands down. |
+| host disable | `mmcli -d` 1 s after the cycle | Disabled; the waiting try is dropped at once; no `+CFUN=1` afterwards. |
 | disable, then enable | `mmcli -e` 35 s later | The user's enable powers the radio up; connected. |
 | disable, then `Bearer.Connect` | direct bearer connect after the disable | State floor lifts the modem to enabled; the try still stands down, no `+CFUN=1`. |
+| WWAN-off during a slow try | `+CFUN=1` answers after 4 s; disable, then low power, queued behind it | The try turns the radio on; the disable runs, then low power: `+CFUN=4`, `+CFUN?` 4; disabled, power state low. |
+| WWAN-off after recovery | disable, then low power, 11 s after the try | `+CFUN=4`, `+CFUN?` 4; disabled, power state low. |
 
 Unit tests cover the try schedule and the `+CFUN?` to power-state mapping.
 `test-fm350-patch-contract.sh` guards the series entry and order, the schedule, the lock
-released between tries, that the plugin issues no disable or enable, and both sides of the
-disable tracking. Not measured yet: the later tries on a real FM350-GL, which need a
+released between tries, the check under the lock before each try, the default lock
+priority, that the plugin issues no disable or enable of its own, the disable tracking (set,
+reset before the unlock, read, and the parent disable still called) and the verified
+power-down. Not measured yet: the later tries on a real FM350-GL, which need a
 fault-injected `+CFUN=1` on the bench.
 
 ---

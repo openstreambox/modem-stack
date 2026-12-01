@@ -130,23 +130,44 @@ grep -Fq '+    self->reattach_later_tries = 0;' "$RESTART_PATCH" ||
 grep -A1 -F '+    schedule (self, delay, (GSourceFunc) later_cb);' "$RESTART_PATCH" |
 	grep -Fq '+    unlock (self);' ||
 	fail 'FM350 radio cycle no longer releases the lock before the later tries'
-grep -Fq '+                                  "fm350gl radio-on retry",' "$RESTART_PATCH" ||
-	fail 'FM350 later radio-on tries no longer take the modem operation lock'
+grep -B1 -F '+                                  "fm350gl radio-on retry",' "$RESTART_PATCH" |
+	grep -Fq 'MM_BASE_MODEM_OPERATION_PRIORITY_DEFAULT,' ||
+	fail 'FM350 later radio-on tries no longer take the modem operation lock at default priority'
+# Once the lock is held the try checks again (a disable may have taken the lock first) and stands
+# down after an activation.
+later_lock_ready=$(awk '/^\+later_lock_ready \(/,/^\+}/' "$RESTART_PATCH")
+for want in '    why = later_blocker (self);' '    if (self->reattach_cancelled) {'; do
+	printf '%s\n' "$later_lock_ready" | grep -Fq "+$want" ||
+		fail "FM350 later radio-on try no longer checks again once it holds the lock: $want"
+done
+grep -Fq '+    if (!mm_base_modem_get_valid (MM_BASE_MODEM (self)) || state < MM_MODEM_STATE_ENABLED)' "$RESTART_PATCH" ||
+	fail 'FM350 later radio-on tries no longer require a valid, enabled modem'
 # Any disable after the cycle ends the tries: set by every disable, cleared only when the tries are
 # scheduled (before the unlock), checked before each try.
 grep -Fq '+    base_modem_class->disable = modem_disable;' "$RESTART_PATCH" ||
 	fail 'FM350 later radio-on tries no longer notice a disable'
-grep -Fq '+    MM_BROADBAND_MODEM_FM350GL (self)->reattach_disable_seen = TRUE;' "$RESTART_PATCH" ||
+grep -Fq '+    fm350->reattach_disable_seen = TRUE;' "$RESTART_PATCH" ||
 	fail 'FM350 disable no longer marks the later radio-on tries as ended'
 grep -A3 -F '+    self->reattach_disable_seen = FALSE;' "$RESTART_PATCH" |
 	grep -Fq '+    unlock (self);' ||
 	fail 'FM350 disable tracking is no longer reset before the cycle releases its lock'
 grep -Fq '+    if (self->reattach_disable_seen)' "$RESTART_PATCH" ||
 	fail 'FM350 later radio-on tries no longer stand down after a disable'
+grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, cancellable, callback, user_data);' "$RESTART_PATCH" ||
+	fail 'FM350 disable hook no longer chains up, so a disable would never complete'
 # No state changes of its own: a managed disable and enable can override a host's radio-off.
-if grep -Eq '^\+.*mm_base_modem_(disable|enable) \(' "$RESTART_PATCH"; then
+if grep -Eq '^\+.*mm_base_modem_(disable|enable) \(' "$RESTART_PATCH" ||
+	grep -E '^\+.*->(enable|disable) \(' "$RESTART_PATCH" | grep -Fvq 'parent_class)->disable (self, cancellable, callback, user_data);'; then
 	fail 'FM350 later radio-on tries disable or enable the modem, which can override a host radio-off'
 fi
+# A verified power-down, so low power (and a host radio-off) turns the radio off.
+grep -Fq '+    iface->modem_power_down = modem_power_down;' "$RESTART_PATCH" ||
+	fail 'FM350 plugin lost its power-down, so low power leaves the radio on'
+power_down=$(awk '/^\+modem_power_down \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$power_down" | grep -Fq '+                              "+CFUN=4",' ||
+	fail 'FM350 power-down no longer sends +CFUN=4'
+grep -Fq '+    else if (state != 4)' "$RESTART_PATCH" ||
+	fail 'FM350 power-down no longer checks that +CFUN? reads 4'
 if grep -Fq '+    mm_base_modem_set_reprobe' "$RESTART_PATCH"; then
 	fail 'FM350 later radio-on tries re-probe the modem, which can race an inhibition'
 fi
