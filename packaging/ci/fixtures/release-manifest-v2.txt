@@ -1,0 +1,71 @@
+# Synthetic assets and counters. Layout and package rows emitted by the closure v2 generator.
+# CeraLive modem-stack release manifest
+# Maps release tag -> exact .deb versions (Phase-B apt + create-release consume this).
+# MANIFEST-COMPLETE: one row per built deb, both arches; runtime closure marked.
+tag: v1.4.0
+version: 1.4.0
+suffix_scheme: per-source-counter
+sources: [ceralive-modem-support libmbim libqmi libqrtr-glib modemmanager]
+closure_version: 2
+runtime_closure_size: 9
+arch_all_closure_size: 1
+index_arches: [arm64 amd64]
+# columns: build_arch  package  source  version  role  filename  sha256
+# build_arch 'all' => the artifact enters EVERY index arch; otherwise its own only.
+all  ceralive-modem-support  ceralive-modem-support  1.4.0  runtime  ceralive-modem-support_1.4.0_all.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  gir1.2-mbim-1.0  libmbim  1.34.0-1~ceralive.2  aux  gir1.2-mbim-1.0_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  gir1.2-modemmanager-1.0  modemmanager  1.24.2-2~ceralive.4  aux  gir1.2-modemmanager-1.0_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  gir1.2-qmi-1.0  libqmi  1.38.0-1~ceralive.3  aux  gir1.2-qmi-1.0_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  gir1.2-qrtr-1.0  libqrtr-glib  1.4.0-1~ceralive.1  aux  gir1.2-qrtr-1.0_1.4.0-1~ceralive.1_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-glib-dev  libmbim  1.34.0-1~ceralive.2  aux  libmbim-glib-dev_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-glib4  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-glib4_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-glib4-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-glib4-dbgsym_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-proxy  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-proxy_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-proxy-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-proxy-dbgsym_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-utils  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-utils_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmbim-utils-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-utils-dbgsym_1.34.0-1~ceralive.2_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmm-glib-dev  modemmanager  1.24.2-2~ceralive.4  aux  libmm-glib-dev_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmm-glib0  modemmanager  1.24.2-2~ceralive.4  runtime  libmm-glib0_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libmm-glib0-dbgsym  modemmanager  1.24.2-2~ceralive.4  aux  libmm-glib0-dbgsym_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-glib-dev  libqmi  1.38.0-1~ceralive.3  aux  libqmi-glib-dev_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-glib5  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-glib5_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-glib5-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-glib5-dbgsym_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-proxy  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-proxy_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-proxy-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-proxy-dbgsym_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-utils  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-utils_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqmi-utils-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-utils-dbgsym_1.38.0-1~ceralive.3_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqrtr-glib-dev  libqrtr-glib  1.4.0-1~ceralive.1  aux  libqrtr-glib-dev_1.4.0-1~ceralive.1_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqrtr-glib0  libqrtr-glib  1.4.0-1~ceralive.1  runtime  libqrtr-glib0_1.4.0-1~ceralive.1_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  libqrtr-glib0-dbgsym  libqrtr-glib  1.4.0-1~ceralive.1  aux  libqrtr-glib0-dbgsym_1.4.0-1~ceralive.1_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  modemmanager  modemmanager  1.24.2-2~ceralive.4  runtime  modemmanager_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  modemmanager-dbgsym  modemmanager  1.24.2-2~ceralive.4  aux  modemmanager-dbgsym_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+amd64  modemmanager-dev  modemmanager  1.24.2-2~ceralive.4  aux  modemmanager-dev_1.24.2-2~ceralive.4_amd64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  gir1.2-mbim-1.0  libmbim  1.34.0-1~ceralive.2  aux  gir1.2-mbim-1.0_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  gir1.2-modemmanager-1.0  modemmanager  1.24.2-2~ceralive.4  aux  gir1.2-modemmanager-1.0_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  gir1.2-qmi-1.0  libqmi  1.38.0-1~ceralive.3  aux  gir1.2-qmi-1.0_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  gir1.2-qrtr-1.0  libqrtr-glib  1.4.0-1~ceralive.1  aux  gir1.2-qrtr-1.0_1.4.0-1~ceralive.1_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-glib-dev  libmbim  1.34.0-1~ceralive.2  aux  libmbim-glib-dev_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-glib4  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-glib4_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-glib4-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-glib4-dbgsym_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-proxy  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-proxy_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-proxy-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-proxy-dbgsym_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-utils  libmbim  1.34.0-1~ceralive.2  runtime  libmbim-utils_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmbim-utils-dbgsym  libmbim  1.34.0-1~ceralive.2  aux  libmbim-utils-dbgsym_1.34.0-1~ceralive.2_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmm-glib-dev  modemmanager  1.24.2-2~ceralive.4  aux  libmm-glib-dev_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmm-glib0  modemmanager  1.24.2-2~ceralive.4  runtime  libmm-glib0_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libmm-glib0-dbgsym  modemmanager  1.24.2-2~ceralive.4  aux  libmm-glib0-dbgsym_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-glib-dev  libqmi  1.38.0-1~ceralive.3  aux  libqmi-glib-dev_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-glib5  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-glib5_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-glib5-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-glib5-dbgsym_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-proxy  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-proxy_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-proxy-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-proxy-dbgsym_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-utils  libqmi  1.38.0-1~ceralive.3  runtime  libqmi-utils_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqmi-utils-dbgsym  libqmi  1.38.0-1~ceralive.3  aux  libqmi-utils-dbgsym_1.38.0-1~ceralive.3_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqrtr-glib-dev  libqrtr-glib  1.4.0-1~ceralive.1  aux  libqrtr-glib-dev_1.4.0-1~ceralive.1_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqrtr-glib0  libqrtr-glib  1.4.0-1~ceralive.1  runtime  libqrtr-glib0_1.4.0-1~ceralive.1_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  libqrtr-glib0-dbgsym  libqrtr-glib  1.4.0-1~ceralive.1  aux  libqrtr-glib0-dbgsym_1.4.0-1~ceralive.1_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  modemmanager  modemmanager  1.24.2-2~ceralive.4  runtime  modemmanager_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  modemmanager-dbgsym  modemmanager  1.24.2-2~ceralive.4  aux  modemmanager-dbgsym_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+arm64  modemmanager-dev  modemmanager  1.24.2-2~ceralive.4  aux  modemmanager-dev_1.24.2-2~ceralive.4_arm64.deb  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+# build_dirs: all amd64 arm64
+# all_debs_total: 55  arch_runtime_rows: 18  arch_all_runtime_rows: 1

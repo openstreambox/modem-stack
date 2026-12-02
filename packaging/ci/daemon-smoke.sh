@@ -139,23 +139,47 @@ sleep 1
 # polkit is installed (plan: "polkit installed"); start it too for realism (best-effort).
 if [ -x /usr/lib/polkit-1/polkitd ]; then /usr/lib/polkit-1/polkitd --no-debug >/tmp/polkitd.log 2>&1 & sleep 1; ok "polkitd started (pid $!)"; fi
 
+# Resolve the unique owner without activation. Use that same connection for the smoke probe
+# so a replacement daemon cannot answer if the process we launched goes away.
+wait_for_bus_owner() { # <well-known-name> <expected-pid> <attempts>
+	local name="$1" pid="$2" attempts="$3" reply owner i
+	for ((i=0; i<attempts; i++)); do
+		if reply="$(busctl --system call org.freedesktop.DBus /org/freedesktop/DBus \
+			org.freedesktop.DBus GetNameOwner s "$name" 2>/dev/null)" &&
+			[[ "$reply" == 's ":'*'"' ]]; then
+			owner="${reply#s \"}"
+			owner="${owner%\"}"
+			if reply="$(busctl --system call org.freedesktop.DBus /org/freedesktop/DBus \
+				org.freedesktop.DBus GetConnectionUnixProcessID s "$owner" 2>/dev/null)" &&
+				[ "$reply" = "u $pid" ]; then
+				printf '%s\n' "$owner"
+				return 0
+			fi
+		fi
+		kill -0 "$pid" 2>/dev/null || break
+		sleep 0.5
+	done
+	return 1
+}
+
 # MM daemon in the background; poll until it owns its well-known name (<= ~15s).
 /usr/sbin/ModemManager --debug >/tmp/mm-daemon.log 2>&1 &
 MM_PID=$!
-owned=0
-for _ in $(seq 1 30); do
-	if busctl --system list 2>/dev/null | grep -q org.freedesktop.ModemManager1; then owned=1; break; fi
-	kill -0 "$MM_PID" 2>/dev/null || { echo "  MM daemon exited early; log:"; sed 's/^/    /' /tmp/mm-daemon.log; break; }
-	sleep 0.5
-done
-[ "$owned" -eq 1 ] && ok "ModemManager owns org.freedesktop.ModemManager1 (pid $MM_PID)" || bad "MM never acquired its bus name"
+if MM_OWNER="$(wait_for_bus_owner org.freedesktop.ModemManager1 "$MM_PID" 30)"; then
+	ok "ModemManager owns org.freedesktop.ModemManager1 (pid $MM_PID)"
+else
+	tail -40 "/tmp/mm-daemon.log" | sed 's/^/    /'
+	bad "org.freedesktop.ModemManager1 was never owned by the launched ModemManager (pid $MM_PID)"
+fi
 
 # ---- ASSERTION 1: busctl introspect shows ObjectManager at the root path ------------------
 echo
 echo "==== busctl introspect (root ObjectManager) ===="
-INTRO="$(busctl --system introspect org.freedesktop.ModemManager1 /org/freedesktop/ModemManager1 2>/tmp/introspect.err || true)"
-echo "$INTRO" | sed 's/^/    /'
-if echo "$INTRO" | grep -q 'org.freedesktop.DBus.ObjectManager'; then ok "root path exposes org.freedesktop.DBus.ObjectManager"; else sed 's/^/    /' /tmp/introspect.err; bad "ObjectManager interface not found at root"; fi
+if [ -n "$MM_OWNER" ]; then
+	INTRO="$(busctl --system introspect "$MM_OWNER" /org/freedesktop/ModemManager1 2>/tmp/introspect.err || true)"
+	echo "$INTRO" | sed 's/^/    /'
+	if echo "$INTRO" | grep -q 'org.freedesktop.DBus.ObjectManager'; then ok "root path exposes org.freedesktop.DBus.ObjectManager"; else sed 's/^/    /' /tmp/introspect.err; bad "ObjectManager interface not found at root"; fi
+fi
 
 # ---- ASSERTION 2: mmcli --version reports the PINNED upstream version --------------------
 echo
@@ -240,15 +264,16 @@ echo "    $WPA_V  (expecting pinned upstream $WPA_UPSTREAM)"
 case "$WPA_V" in *"v${WPA_UPSTREAM}"*) ok "wpa_supplicant reports v$WPA_UPSTREAM" ;; *) bad "wpa_supplicant version is not $WPA_UPSTREAM" ;; esac
 /usr/sbin/wpa_supplicant -u -s -O DIR=/run/wpa_supplicant,GROUP=netdev >/tmp/wpa-daemon.log 2>&1 &
 WPA_PID=$!
-owned=0
-for _ in $(seq 1 30); do
-	if busctl --system list 2>/dev/null | grep -q fi.w1.wpa_supplicant1; then owned=1; break; fi
-	kill -0 "$WPA_PID" 2>/dev/null || { echo "  wpa_supplicant exited early; log:"; sed 's/^/    /' /tmp/wpa-daemon.log; break; }
-	sleep 0.5
-done
-[ "$owned" -eq 1 ] && ok "wpa_supplicant owns fi.w1.wpa_supplicant1 (pid $WPA_PID)" || bad "wpa_supplicant never acquired its bus name"
-INTRO="$(busctl --system introspect fi.w1.wpa_supplicant1 /fi/w1/wpa_supplicant1 2>/tmp/wpa-introspect.err || true)"
-if echo "$INTRO" | grep -q 'fi.w1.wpa_supplicant1'; then ok "/fi/w1/wpa_supplicant1 exports fi.w1.wpa_supplicant1"; else sed 's/^/    /' /tmp/wpa-introspect.err; bad "wpa_supplicant root interface not found"; fi
+if WPA_OWNER="$(wait_for_bus_owner fi.w1.wpa_supplicant1 "$WPA_PID" 30)"; then
+	ok "wpa_supplicant owns fi.w1.wpa_supplicant1 (pid $WPA_PID)"
+else
+	tail -40 "/tmp/wpa-daemon.log" | sed 's/^/    /'
+	bad "fi.w1.wpa_supplicant1 was never owned by the launched wpa_supplicant (pid $WPA_PID)"
+fi
+if [ -n "$WPA_OWNER" ]; then
+	INTRO="$(busctl --system introspect "$WPA_OWNER" /fi/w1/wpa_supplicant1 2>/tmp/wpa-introspect.err || true)"
+	if echo "$INTRO" | grep -q 'fi.w1.wpa_supplicant1'; then ok "/fi/w1/wpa_supplicant1 exports fi.w1.wpa_supplicant1"; else sed 's/^/    /' /tmp/wpa-introspect.err; bad "wpa_supplicant root interface not found"; fi
+fi
 
 # ---- ASSERTION 7: NetworkManager starts and reports the pinned version ---------------------
 echo
@@ -260,15 +285,14 @@ echo "$NMCLI_V" | grep -qE "(^|[^0-9.])${NM_TAG//./\\.}([^0-9]|\$)" && ok "nmcli
 mkdir -p /run/NetworkManager /var/lib/NetworkManager
 /usr/sbin/NetworkManager --no-daemon --log-level=INFO >/tmp/nm-daemon.log 2>&1 &
 NM_PID=$!
-owned=0
-for _ in $(seq 1 40); do
-	if busctl --system list 2>/dev/null | grep -q 'org.freedesktop.NetworkManager '; then owned=1; break; fi
-	kill -0 "$NM_PID" 2>/dev/null || { echo "  NetworkManager exited early; log:"; sed 's/^/    /' /tmp/nm-daemon.log; break; }
-	sleep 0.5
-done
-[ "$owned" -eq 1 ] && ok "NetworkManager owns org.freedesktop.NetworkManager (pid $NM_PID)" || { sed 's/^/    /' /tmp/nm-daemon.log | tail -40; bad "NetworkManager never acquired its bus name"; }
-if [ "$owned" -eq 1 ]; then
-	NM_RUN_V="$(busctl --system get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Version 2>/dev/null || true)"
+if NM_OWNER="$(wait_for_bus_owner org.freedesktop.NetworkManager "$NM_PID" 40)"; then
+	ok "NetworkManager owns org.freedesktop.NetworkManager (pid $NM_PID)"
+else
+	tail -40 "/tmp/nm-daemon.log" | sed 's/^/    /'
+	bad "org.freedesktop.NetworkManager was never owned by the launched NetworkManager (pid $NM_PID)"
+fi
+if [ -n "$NM_OWNER" ]; then
+	NM_RUN_V="$(busctl --system get-property "$NM_OWNER" /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Version 2>/dev/null || true)"
 	echo "    D-Bus Version property: $NM_RUN_V"
 	case "$NM_RUN_V" in *"\"${NM_TAG}"*) ok "running NetworkManager reports $NM_TAG over D-Bus" ;; *) bad "running NetworkManager Version is '$NM_RUN_V', expected $NM_TAG" ;; esac
 fi

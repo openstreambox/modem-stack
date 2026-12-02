@@ -1,6 +1,6 @@
 name: Upstream freshness watch
 
-# Weekly check: has a newer STABLE release of ModemManager / libmbim / libqmi / libqrtr-glib
+# Daily check: has a newer STABLE release of ModemManager / libmbim / libqmi / libqrtr-glib
 # (or of its Debian salsa packaging tag) appeared since we pinned? And for network-manager and
 # wpa, which rebuild the target suite's own revision with a patch series: does trixie,
 # trixie-security or trixie-updates now ship a newer revision (a point release or a `+deb13uN`
@@ -25,9 +25,9 @@ name: Upstream freshness watch
 # up-to-date one, which is the failure mode worth knowing about.
 on:
   schedule:
-    # Mondays, 06:17 UTC. Off the hour on purpose — GitHub's scheduler is heavily contended at
-    # :00 and delays a run that has no deadline anyway.
-    - cron: "17 6 * * 1"
+    # Daily at 06:17 UTC to leave time for a reviewed rebuild within 72 hours of a Debian
+    # security update. Schedule off the hour to reduce scheduler contention.
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:

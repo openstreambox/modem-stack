@@ -40,6 +40,7 @@ DOCKER_LOG="$ROOT/docker.log"
 mkdir -p "$FIXTURE_PKG/ci" "$STUB_BIN" "$STUB_BUILDS"
 
 # ---- a minimal standalone packaging tree ------------------------------------------------------
+cp "$BUILD_SCRIPT" "$FIXTURE_PKG/ci/build-stack.sh"
 cp "$INJECT_SCRIPT" "$FIXTURE_PKG/ci/inject-deb-version.sh"
 cp "$HERE/tag-guard.sh" "$FIXTURE_PKG/ci/tag-guard.sh"
 cp "$HERE/check-package-sets.sh" "$FIXTURE_PKG/ci/check-package-sets.sh"
@@ -278,6 +279,24 @@ run_inject_src() { # <source> <manifest>
 		bash "$FIXTURE_PKG/ci/inject-deb-version.sh" --source "$1" v1.2.0 >"$OUT" 2>"$ERR"
 }
 
+M_V2="$HERE/fixtures/release-manifest-v2.txt"
+run_inject_src network-manager "$M_V2"; rc=$?
+assert_rc "$rc" 0 "network-manager can first appear after closure v2"
+assert_injected_suffix '--newversion 1.52.1-1+ceralive.1' "network-manager starts at +ceralive.1"
+run_inject_src wpa "$M_V2"; rc=$?
+assert_rc "$rc" 0 "wpa can first appear after closure v2"
+assert_injected_suffix '--newversion 2:2.10-24+ceralive.1' "wpa starts at +ceralive.1 and keeps the epoch"
+run_inject_src libqmi "$M_V2"; rc=$?
+assert_rc "$rc" 0 "an existing source still reads its v2 counter"
+assert_injected_suffix '--newversion 1.38.0-1~ceralive.4' "libqmi advances its existing counter"
+
+M_V3_MISSING="$ROOT/manifest-v3-missing-source.txt"
+awk '$3 != "wpa"' "$M_ABOVE" >"$M_V3_MISSING"
+run_inject_src wpa "$M_V3_MISSING"; rc=$?
+assert_rc "$rc" 3 "a missing wpa source in closure v3 is refused"
+assert_err "ZERO rows" "v3 missing-source failure explains the discrepancy"
+if [ ! -s "$DCH_LOG" ]; then ok "v3 refusal leaves the changelog untouched"; else bad "v3 refusal called dch"; fi
+
 run_inject_src network-manager "$M_ABOVE"; rc=$?
 assert_rc "$rc" 0 "network-manager prior counter .2 (arch + all rows) exits 0"
 assert_injected_suffix '--newversion 1.52.1-1+ceralive.3' "network-manager injects 1.52.1-1+ceralive.3"
@@ -372,6 +391,45 @@ assert_err "libqmi-glib5" "merged-set failure NAMES the missing carried package"
 assert_err "MISSING (expected, not staged)" "failure comes from the merged runtime-set assertion"
 if [ ! -s "$DOCKER_LOG" ]; then ok "failing zero-build assertion also never invokes docker"; else bad "failing zero-build path invoked docker"; fi
 
+
+echo
+echo "== test builds refuse paths that overlap release staging before touching outputs =="
+RELEASE_ROOT="$FIXTURE_PKG/build"
+SAFE_ROOT="$FIXTURE_PKG/build-test-fixture"
+mkdir -p "$RELEASE_ROOT/amd64" "$ROOT/release-all"
+ln -s "$RELEASE_ROOT/amd64" "$ROOT/release-alias"
+ln -s "$ROOT/release-all" "$RELEASE_ROOT/all"
+touch "$RELEASE_ROOT/amd64/sentinel.changes" "$ROOT/release-all/network-manager-l10n_sentinel_all.deb"
+: >"$DOCKER_LOG"
+for dests in direct ancestor descendant alias arch-all; do
+	test_out="$SAFE_ROOT/amd64"
+	test_all="$SAFE_ROOT/all"
+	case "$dests" in
+	direct) test_out="$RELEASE_ROOT/amd64" ;;
+	ancestor) test_out="$FIXTURE_PKG" ;;
+	descendant) test_out="$RELEASE_ROOT/arm64/nested" ;;
+	alias) test_out="$ROOT/release-alias" ;;
+	arch-all) test_all="$ROOT/release-all" ;;
+	esac
+	TEST_BUILD=1 BUILD_SOURCES=network-manager OUT="$test_out" OUT_ALL="$test_all" \
+		PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+		bash "$FIXTURE_PKG/ci/build-stack.sh" amd64 >"$OUT" 2>"$ERR"
+	rc=$?
+	assert_rc "$rc" 3 "test build refuses release staging overlap ($dests)"
+	assert_err "overlaps release staging path" "test build names the path conflict ($dests)"
+done
+if [ -f "$RELEASE_ROOT/amd64/sentinel.changes" ] &&
+	[ -f "$ROOT/release-all/network-manager-l10n_sentinel_all.deb" ] &&
+	[ ! -e "$RELEASE_ROOT/arm64" ] && [ ! -e "$SAFE_ROOT" ] && [ ! -s "$DOCKER_LOG" ]; then
+	ok "refusal precedes directory creation, cleanup and Docker"
+else
+	bad "a refused build touched release or test staging or called Docker"
+fi
+write_full_staged_set "$ZERO_OUT" 2 "$ZERO_ALL"
+TEST_BUILD=1 BUILD_SOURCES="" OUT="$ZERO_OUT" OUT_ALL="$ZERO_ALL" \
+	PATH="$STUB_BIN:$PATH" DOCKER_LOG="$DOCKER_LOG" \
+	bash "$FIXTURE_PKG/ci/build-stack.sh" amd64 >"$OUT" 2>"$ERR"
+assert_rc "$?" 0 "test build accepts isolated custom staging paths"
 
 echo
 echo "== arch:all half: an amd64 build of network-manager stages its arch:all debs in build/all =="

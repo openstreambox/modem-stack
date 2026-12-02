@@ -65,8 +65,8 @@ each at trixie's own revision with a quilt series in `packaging/<source>/debian/
 Their versions are `<trixie version>+ceralive.N`, so they replace the stock packages as a
 plain upgrade (`docs/VERSIONING.md`). The network-manager series lets a reapply of
 `802-11-wireless.bssid` move an activated station to the chosen BSS; the wpa series makes a
-bssid write on a network cancel the connection work already queued for it. Patches backported
-unchanged from upstream releases record their upstream commit. It is a fourth, separate
+bssid write on a network cancel the connection work already queued for it. Backports record
+their upstream commit. It is a fourth, separate
 waiver of §1, held by the openstreambox fork and limited to its release line, on the same
 terms as the `0004` and `0005` waivers. Requirement 1: a live Wi-Fi station cannot be moved
 to a chosen BSS through NetworkManager's Reapply, and a bssid write does not cancel queued
@@ -79,6 +79,8 @@ the release line as the sign-off. Patches used only by test builds live in
 `~osbtest` versions that every release script refuses (`packaging/README.md`, "Test builds").
 The waiver is retired when upstream NetworkManager and wpa_supplicant ship equivalent
 behaviour, at which point the sources return to stock or are dropped from the release line.
+Rebuild a newer Debian security revision within 72 hours of its publication. The freshness
+watch checks the trixie suites daily to leave time for pin verification, review and rebuild.
 
 ## 2. Upstream-contribution-first
 

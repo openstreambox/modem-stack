@@ -288,6 +288,21 @@ clean_run_outputs() { # <out-dir> <expected-packages-file> <out-all-dir> <arch>
 	done
 }
 
+guard_test_outputs() { # <release-root> <arch-output> <arch-all-output>
+	local release_root="$1" output release_path
+	shift
+	for output in "$@"; do
+		output="$(realpath -m -- "$output")" || die "cannot resolve test output path"
+		# Resolve each staging path as it may itself be a symlink.
+		for release_path in "$release_root" "$release_root/amd64" "$release_root/arm64" "$release_root/all"; do
+			release_path="$(realpath -m -- "$release_path")" || die "cannot resolve release staging path"
+			if [[ "${output%/}/" == "${release_path%/}/"* || "${release_path%/}/" == "${output%/}/"* ]]; then
+				refuse "test output '$output' overlaps release staging path '$release_path'"
+			fi
+		done
+	done
+}
+
 resolve_build_set
 CANONICAL_BUILD_SOURCES="${BUILD_SOURCE_KEYS[*]}"
 
@@ -310,6 +325,9 @@ if [ "${BUILD_IN_CONTAINER:-0}" != 1 ]; then
 	esac
 	OUT="${OUT:-$BUILD_TREE/$ARCH}"
 	OUT_ALL="${OUT_ALL:-$BUILD_TREE/all}"
+	if [ "${TEST_BUILD:-0}" = 1 ]; then
+		guard_test_outputs "$PKG_ROOT/build" "$OUT" "$OUT_ALL"
+	fi
 	mkdir -p "$OUT" "$OUT_ALL"
 	clean_run_outputs "$OUT" "$PKG_ROOT/ci/expected-packages.txt" "$OUT_ALL" "$ARCH"
 

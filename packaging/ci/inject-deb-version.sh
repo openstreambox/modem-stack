@@ -8,7 +8,8 @@
 # N is derived from EVERY previous-manifest row for that source (both arches, runtime and aux),
 # and is accepted only when those rows are coherent. Entirely legacy rows (~ceraliveX.Y.Z, which
 # only below-upstream sources ever had), or an absent previous manifest during the force-all
-# bootstrap, initialize at .1. Non-tag builds keep a fixed dev suffix: ~ceralive0.0.0~dev, or
+# bootstrap, initialize at .1. The sources introduced in closure v3 also start at .1 when
+# absent from a v2 manifest. Non-tag builds keep a fixed dev suffix: ~ceralive0.0.0~dev, or
 # +ceralive.0~dev for an above-stock source (still above stock, below every release).
 #
 # TEST_BUILD=1 appends ~osbtest1 to whatever version results, for a source with a test-build
@@ -109,6 +110,17 @@ derive_release_suffix() { # <source>
 			'$0 !~ /^#/ && NF==7 && $1 !~ /:$/ && $3==source_name { print $4 }' "$manifest"
 	)
 	if [ "${#versions[@]}" -eq 0 ]; then
+		case "$source_name" in
+		network-manager | wpa)
+			# v2 predates these sources. Missing rows in v3 must still fail closed.
+			if awk '$1 == "closure_version:" { headers++; v2 = (NF == 2 && $2 == "2") }
+				END { exit !(headers == 1 && v2) }' "$manifest"; then
+				log "source '$source_name': introduced after closure v2; initializing counter at .1"
+				printf '%s\n' '+ceralive.1'
+				return 0
+			fi
+			;;
+		esac
 		refuse "source '$source_name' is being rebuilt but previous manifest '$manifest' contains ZERO rows for it; no counter can be derived"
 	fi
 

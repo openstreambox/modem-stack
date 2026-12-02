@@ -111,12 +111,13 @@ trixie. They differ from the ModemManager stack in four ways, all driven by
 
 - **Pinned to trixie's own revision**, not salsa's newest tag: network-manager `1.52.1-1`
   (salsa `debian/1.52.1-1`) and wpa `2:2.10-24` (salsa `debian/2%2.10-24`; the tag spells the
-  epoch as `%`, and `read-pin.sh` maps it back). No suite adaptation is needed; the checked-in
-  `debian/` trees equal the salsa tags except for the patch series.
+  epoch as `%`, and `read-pin.sh` maps it back). The checked-in `debian/` trees carry the
+  patch series and anchor wpa's build-output ignore rules so Git tracks the source configs.
 - **Above stock.** Versions are `<trixie version>+ceralive.N` (dev builds `+ceralive.0~dev`), so
   stock → ours is a plain upgrade and the contract suite performs it without
   `--allow-downgrades`. A Debian stable or security update (`+deb13uN`) sorts above ours; the
-  freshness watch reports it and it is re-pinned and rebuilt as `<that version>+ceralive.N`.
+  freshness watch checks trixie, trixie-security and trixie-updates daily to leave time
+  to re-pin and rebuild a security update as `<that version>+ceralive.N` within 72 hours.
 - **Patch series.** Each carries its fork series in `<source>/debian/patches/` after Debian's own
   entries, recorded as a release-line waiver in `POLICY.md` §1. Patches used only by test builds
   live in `<source>/test-patches/` ([Test builds](#test-builds)).
@@ -142,7 +143,8 @@ tree before building, and every built version gets `~osbtest1` appended (for exa
 [`ci/apply-test-patches.sh`](ci/apply-test-patches.sh)) and turns on their build option; wpa sets
 `CONFIG_TESTING_OPTIONS=y` in the wpa_supplicant build config (Debian's hostapd config already
 sets it) and appends any `wpa/test-patches/series`. Output goes to `build-osbtest/<arch>/` and
-`build-osbtest/all/` (gitignored), never `build/`. `generate-release-manifest.sh`,
+`build-osbtest/all/` (gitignored). `OUT` or `OUT_ALL` overrides that overlap the
+release staging tree are rejected before cleanup. `generate-release-manifest.sh`,
 `stage-carryforward-debs.sh` and `reconcile-release-assets.sh` refuse any deb or manifest row
 with `~osbtest`, and the contract suite refuses one unless `CONTRACT_ALLOW_TEST_BUILD=1`.
 A test build sorts just below the release build of the same counter, so installing the release
@@ -184,7 +186,8 @@ wired in `release.yml`'s `build-deb`:
    stale `*.changes`/`*.buildinfo` and artifacts of the selected sources are removed. Each
    selected source gets one `inject-deb-version.sh` call which derives that source's next
    counter (`~ceralive.N`, or `+ceralive.N` for network-manager and wpa) from the
-   already-resolved previous manifest.
+   already-resolved previous manifest. When migrating from closure v2, network-manager and
+   wpa have no previous rows and start at `+ceralive.1`.
 5. **Assert the MERGED closure** — the runtime closure (14 arch-dependent packages, plus
    network-manager's arch:all runtime packages on amd64) is asserted at the end of every run
    over built **plus** carried debs. A **zero-build run** starts no container at all
