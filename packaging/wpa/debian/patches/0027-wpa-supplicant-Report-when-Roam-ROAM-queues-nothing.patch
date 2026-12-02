@@ -54,11 +54,11 @@ Last-Update: 2026-12-02
 ---
  wpa_supplicant/ctrl_iface.c             |  23 ++----
  wpa_supplicant/dbus/dbus_new.h          |   2 +
- wpa_supplicant/dbus/dbus_new_handlers.c |  22 +++---
+ wpa_supplicant/dbus/dbus_new_handlers.c |  22 +++--
  wpa_supplicant/sme.c                    |  11 ++-
- wpa_supplicant/wpa_supplicant.c         | 132 ++++++++++++++++++++++++++++++--
+ wpa_supplicant/wpa_supplicant.c         | 141 ++++++++++++++++++++++++++++++--
  wpa_supplicant/wpa_supplicant_i.h       |   4 +
- 6 files changed, 161 insertions(+), 33 deletions(-)
+ 6 files changed, 168 insertions(+), 35 deletions(-)
 
 diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
 index 25d597a..8f19971 100644
@@ -200,10 +200,10 @@ index fa158e2..f02b717 100644
  
  
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index de9a5db..b61e806 100644
+index c59f719..3ff1108 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -2373,11 +2373,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+@@ -2378,11 +2378,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
  	cwork->bss = bss;
  	cwork->ssid = ssid;
  	wpas_connect_work_set_bssid(cwork, ssid);
@@ -218,7 +218,7 @@ index de9a5db..b61e806 100644
  }
  
  
-@@ -3647,6 +3650,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
+@@ -3652,6 +3655,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
  	if (cwork->bss_removed || !wpas_valid_bss_ssid(wpa_s, bss, ssid) ||
  	    wpas_network_disabled(wpa_s, ssid)) {
  		wpa_dbg(wpa_s, MSG_DEBUG, "BSS/SSID entry for association not valid anymore - drop connection attempt");
@@ -230,7 +230,7 @@ index de9a5db..b61e806 100644
  		wpas_connect_work_done(wpa_s);
  		return;
  	}
-@@ -6308,9 +6316,10 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+@@ -6314,9 +6322,10 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  
  
  /*
@@ -244,7 +244,7 @@ index de9a5db..b61e806 100644
   */
  static unsigned int radio_remove_pending_connect(
  	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
-@@ -6327,7 +6336,7 @@ static unsigned int radio_remove_pending_connect(
+@@ -6333,15 +6342,21 @@ static unsigned int radio_remove_pending_connect(
  			continue;
  
  		cwork = work->ctx;
@@ -253,17 +253,24 @@ index de9a5db..b61e806 100644
  			continue;
  
  		if (match && (work->started || !match(cwork, ctx)))
-@@ -6335,7 +6344,8 @@ static unsigned int radio_remove_pending_connect(
+ 			continue;
  
- 		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
- 			   work->type, work,
+-		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
+-			   work->type, work,
 -			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
-+			   wpa_ssid_txt(cwork->ssid->ssid,
-+					cwork->ssid->ssid_len));
++		/* Other networks of queued works are not dereferenced */
++		if (ssid)
++			wpa_printf(MSG_DEBUG,
++				   "Remove radio work '%s'@%p ssid=%s",
++				   work->type, work,
++				   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
++		else
++			wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p",
++				   work->type, work);
  		work->cb(work, 1);
  		radio_work_free(work);
  		removed++;
-@@ -6453,6 +6463,118 @@ void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
+@@ -6459,6 +6474,118 @@ void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
  }
  
  

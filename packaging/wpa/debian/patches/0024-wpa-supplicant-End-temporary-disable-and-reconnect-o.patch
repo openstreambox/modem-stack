@@ -97,10 +97,10 @@ index 25b0c24..e64bce7 100644
  	struct wpa_supplicant *wpa_s, const u8 *bssid)
  {
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index a923d81..de9a5db 100644
+index 75e83d6..c59f719 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -6402,23 +6402,54 @@ static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
+@@ -6408,23 +6408,54 @@ static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
   * Connection work for the network that has not yet been started is removed if
   * it is an explicit roam, if the new value excludes the BSS of the work, or if
   * the value changed and the work was queued under the previous value.
