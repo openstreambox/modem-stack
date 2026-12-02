@@ -21,13 +21,12 @@ Description: wpa_supplicant: Cancel queued connection work on a network BSSID wr
  changed by this; neither is the deferred connection after a BTM response.
  .
  The work records the bssid parameter it was queued under. The removal
- uses radio_remove_pending_connect(), backported from the development
- branch where it removes the connection work of a removed network, with a
- filter added. The deinit callbacks of the removed work already clear
- roam_in_progress and bss_trans_mgmt_in_progress; roam_start is cleared
- here since it belongs to the removed attempt and would otherwise be
- reported as a roam time at the next completed connection. reassociate is
- left alone since other requests own it.
+ reuses radio_remove_pending_connect() with a filter. The deinit callbacks
+ of the removed work already clear roam_in_progress and
+ bss_trans_mgmt_in_progress; roam_start is cleared here since it belongs
+ to the removed attempt and would otherwise be reported as a roam time at
+ the next completed connection. reassociate is left alone since other
+ requests own it.
  .
  The D-Bus setter applies dictionary entries one at a time, so a bssid
  entry may already have been applied when a later entry fails. The setter
@@ -40,25 +39,21 @@ Description: wpa_supplicant: Cancel queued connection work on a network BSSID wr
  Add a CONFIG_TESTING_OPTIONS control interface parameter, SET
  hold_connect_work <0/1>, that keeps connection radio work from being
  started.
- .
- This patch includes a backport of radio_remove_pending_connect()
- from the hostap development branch, extended with the filter
- described above. 2.10 does not have that function.
 Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "wpa_supplicant: Cancel queued connection work on a network BSSID write" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/ctrl_iface.c                 |  16 ++++
- wpa_supplicant/dbus/dbus_new_handlers.c     |  27 +++++-
+ wpa_supplicant/dbus/dbus_new_handlers.c     |  27 ++++++-
  wpa_supplicant/dbus/dbus_new_handlers.h     |   2 +-
  wpa_supplicant/dbus/dbus_new_handlers_p2p.c |   5 +-
  wpa_supplicant/sme.c                        |   1 +
- wpa_supplicant/wpa_supplicant.c             | 123 ++++++++++++++++++++++++++++
+ wpa_supplicant/wpa_supplicant.c             | 109 ++++++++++++++++++++++++++--
  wpa_supplicant/wpa_supplicant.conf          |   6 ++
- wpa_supplicant/wpa_supplicant_i.h           |   9 ++
- 8 files changed, 183 insertions(+), 6 deletions(-)
+ wpa_supplicant/wpa_supplicant_i.h           |   9 +++
+ 8 files changed, 164 insertions(+), 11 deletions(-)
 
 diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
 index bcd67fc..25d597a 100644
@@ -245,10 +240,22 @@ index 7f43216..fa158e2 100644
  #ifdef CONFIG_SAE
  	wpa_s->sme.sae.state = SAE_NOTHING;
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index 917aca4..0376efc 100644
+index e0682a1..a923d81 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -2369,6 +2369,7 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+@@ -129,8 +129,9 @@ static void wpas_update_fils_connect_params(struct wpa_supplicant *wpa_s);
+ #ifdef CONFIG_OWE
+ static void wpas_update_owe_connect_params(struct wpa_supplicant *wpa_s);
+ #endif /* CONFIG_OWE */
+-static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+-					 const struct wpa_ssid *ssid);
++static unsigned int radio_remove_pending_connect(
++	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
++	bool (*match)(struct wpa_connect_work *cwork, void *ctx), void *ctx);
+ 
+ 
+ #ifdef CONFIG_WEP
+@@ -2371,6 +2372,7 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
  
  	cwork->bss = bss;
  	cwork->ssid = ssid;
@@ -256,7 +263,16 @@ index 917aca4..0376efc 100644
  
  	if (radio_add_work(wpa_s, bss ? bss->freq : 0, "connect", 1,
  			   wpas_start_assoc_cb, cwork) < 0) {
-@@ -6225,6 +6226,13 @@ static void radio_start_next_work(void *eloop_ctx, void *timeout_ctx)
+@@ -4251,7 +4253,7 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
+ 	if (!ssid)
+ 		return -1;
+ 	wpas_notify_network_removed(wpa_s, ssid);
+-	radio_remove_pending_connect(wpa_s, ssid);
++	radio_remove_pending_connect(wpa_s, ssid, NULL, NULL);
+ 
+ 	if (wpa_s->last_ssid == ssid)
+ 		wpa_s->last_ssid = NULL;
+@@ -6228,6 +6230,13 @@ static void radio_start_next_work(void *eloop_ctx, void *timeout_ctx)
  	}
  
  	wpa_s = work->wpa_s;
@@ -270,10 +286,12 @@ index 917aca4..0376efc 100644
  	os_get_reltime(&now);
  	os_reltime_sub(&now, &work->time, &diff);
  	wpa_dbg(wpa_s, MSG_DEBUG,
-@@ -6279,6 +6287,121 @@ void radio_remove_works(struct wpa_supplicant *wpa_s,
+@@ -6298,12 +6307,19 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  }
  
  
+-static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+-					 const struct wpa_ssid *ssid)
 +/*
 + * Remove connection works for the network. If match is set, only works that
 + * have not yet been started and for which match() returns true are removed.
@@ -282,29 +300,26 @@ index 917aca4..0376efc 100644
 +static unsigned int radio_remove_pending_connect(
 +	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
 +	bool (*match)(struct wpa_connect_work *cwork, void *ctx), void *ctx)
-+{
-+	struct wpa_radio_work *work, *tmp;
-+	struct wpa_radio *radio = wpa_s->radio;
-+	struct wpa_connect_work *cwork;
+ {
+ 	struct wpa_radio_work *work, *tmp;
+ 	struct wpa_radio *radio = wpa_s->radio;
+ 	struct wpa_connect_work *cwork;
 +	unsigned int removed = 0;
-+
-+	dl_list_for_each_safe(work, tmp, &radio->work, struct wpa_radio_work,
-+			      list) {
-+		if (!radio_work_is_connect(work))
-+			continue;
-+
-+		cwork = work->ctx;
-+		if (cwork->ssid != ssid)
-+			continue;
-+
+ 
+ 	dl_list_for_each_safe(work, tmp, &radio->work, struct wpa_radio_work,
+ 			      list) {
+@@ -6314,11 +6330,94 @@ static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+ 		if (cwork->ssid != ssid)
+ 			continue;
+ 
 +		if (match && (work->started || !match(cwork, ctx)))
 +			continue;
 +
-+		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
-+			   work->type, work,
-+			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
-+		work->cb(work, 1);
-+		radio_work_free(work);
+ 		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
+ 			   work->type, work,
+ 			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
+ 		work->cb(work, 1);
+ 		radio_work_free(work);
 +		removed++;
 +	}
 +
@@ -385,13 +400,9 @@ index 917aca4..0376efc 100644
 +		/* The start time belonged to the removed connection attempt */
 +		wpa_s->roam_start.sec = 0;
 +		wpa_s->roam_start.usec = 0;
-+	}
-+}
-+
-+
- void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
- {
- 	struct wpa_radio_work *work;
+ 	}
+ }
+ 
 diff --git a/wpa_supplicant/wpa_supplicant.conf b/wpa_supplicant/wpa_supplicant.conf
 index d63f73c..4105f7d 100644
 --- a/wpa_supplicant/wpa_supplicant.conf

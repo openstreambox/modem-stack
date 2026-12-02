@@ -12,7 +12,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "wpa_supplicant: Leave network BSSID unchanged when parsing fails" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/config.c | 15 ++++++++++++---
  1 file changed, 12 insertions(+), 3 deletions(-)

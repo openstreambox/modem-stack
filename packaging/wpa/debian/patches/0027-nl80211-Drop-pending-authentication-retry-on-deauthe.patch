@@ -22,7 +22,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "nl80211: Drop pending authentication retry on deauthentication" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  src/drivers/driver_nl80211.c       | 13 +++++++++++++
  src/drivers/driver_nl80211.h       |  1 +

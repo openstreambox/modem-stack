@@ -13,7 +13,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "wpa_supplicant: Honor network BSSID in fast reconnect" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/events.c | 12 ++++++++----
  1 file changed, 8 insertions(+), 4 deletions(-)

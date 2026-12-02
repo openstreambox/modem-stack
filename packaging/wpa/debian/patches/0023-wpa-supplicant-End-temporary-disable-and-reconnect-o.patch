@@ -33,7 +33,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "wpa_supplicant: End temporary disable and reconnect on a network BSSID write" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/events.c            | 34 ++++++++++++++++++++++++++++------
  wpa_supplicant/wpa_supplicant.c    | 35 +++++++++++++++++++++++++++++++++--
@@ -97,10 +97,10 @@ index 25b0c24..e64bce7 100644
  	struct wpa_supplicant *wpa_s, const u8 *bssid)
  {
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index 0376efc..47daa58 100644
+index a923d81..de9a5db 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -6382,23 +6382,54 @@ static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
+@@ -6402,23 +6402,54 @@ static bool connect_work_voided_by_bssid(struct wpa_connect_work *cwork,
   * Connection work for the network that has not yet been started is removed if
   * it is an explicit roam, if the new value excludes the BSS of the work, or if
   * the value changed and the work was queued under the previous value.

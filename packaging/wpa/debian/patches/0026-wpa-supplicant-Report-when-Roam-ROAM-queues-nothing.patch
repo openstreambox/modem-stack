@@ -50,7 +50,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "wpa_supplicant: Report when Roam/ROAM queues nothing and leave no state" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/ctrl_iface.c             |  23 ++----
  wpa_supplicant/dbus/dbus_new.h          |   2 +
@@ -200,10 +200,10 @@ index fa158e2..f02b717 100644
  
  
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index 47daa58..57d9a9a 100644
+index de9a5db..b61e806 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -2370,11 +2370,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+@@ -2373,11 +2373,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
  	cwork->bss = bss;
  	cwork->ssid = ssid;
  	wpas_connect_work_set_bssid(cwork, ssid);
@@ -218,7 +218,7 @@ index 47daa58..57d9a9a 100644
  }
  
  
-@@ -3644,6 +3647,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
+@@ -3647,6 +3650,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
  	if (cwork->bss_removed || !wpas_valid_bss_ssid(wpa_s, bss, ssid) ||
  	    wpas_network_disabled(wpa_s, ssid)) {
  		wpa_dbg(wpa_s, MSG_DEBUG, "BSS/SSID entry for association not valid anymore - drop connection attempt");
@@ -230,7 +230,7 @@ index 47daa58..57d9a9a 100644
  		wpas_connect_work_done(wpa_s);
  		return;
  	}
-@@ -6288,9 +6296,10 @@ void radio_remove_works(struct wpa_supplicant *wpa_s,
+@@ -6308,9 +6316,10 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  
  
  /*
@@ -244,7 +244,7 @@ index 47daa58..57d9a9a 100644
   */
  static unsigned int radio_remove_pending_connect(
  	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
-@@ -6307,7 +6316,7 @@ static unsigned int radio_remove_pending_connect(
+@@ -6327,7 +6336,7 @@ static unsigned int radio_remove_pending_connect(
  			continue;
  
  		cwork = work->ctx;
@@ -253,7 +253,7 @@ index 47daa58..57d9a9a 100644
  			continue;
  
  		if (match && (work->started || !match(cwork, ctx)))
-@@ -6315,7 +6324,8 @@ static unsigned int radio_remove_pending_connect(
+@@ -6335,7 +6344,8 @@ static unsigned int radio_remove_pending_connect(
  
  		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
  			   work->type, work,
@@ -263,7 +263,7 @@ index 47daa58..57d9a9a 100644
  		work->cb(work, 1);
  		radio_work_free(work);
  		removed++;
-@@ -6449,6 +6459,118 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+@@ -6453,6 +6463,118 @@ void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
  }
  
  

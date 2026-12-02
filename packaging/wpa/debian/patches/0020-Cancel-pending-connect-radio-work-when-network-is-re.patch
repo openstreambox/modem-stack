@@ -1,0 +1,66 @@
+Description: Cancel pending connect radio work when network is removed
+ When a network is removed it is not desired to proceed the connect
+ process. So cancel corresponding pending connect work when the related
+ network is removed.
+Author: Huang Chenming <chenhuan@qti.qualcomm.com>
+Origin: backport, https://git.w1.fi/cgit/hostap/commit/?id=1d791939dcdf839b33fe96e56259242c9af2d5f7
+Applied-Upstream: 2.12
+Forwarded: not-needed
+Last-Update: 2026-12-02
+---
+ wpa_supplicant/wpa_supplicant.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index 917aca4..e0682a1 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -129,6 +129,8 @@ static void wpas_update_fils_connect_params(struct wpa_supplicant *wpa_s);
+ #ifdef CONFIG_OWE
+ static void wpas_update_owe_connect_params(struct wpa_supplicant *wpa_s);
+ #endif /* CONFIG_OWE */
++static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
++					 const struct wpa_ssid *ssid);
+ 
+ 
+ #ifdef CONFIG_WEP
+@@ -4249,6 +4251,7 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
+ 	if (!ssid)
+ 		return -1;
+ 	wpas_notify_network_removed(wpa_s, ssid);
++	radio_remove_pending_connect(wpa_s, ssid);
+ 
+ 	if (wpa_s->last_ssid == ssid)
+ 		wpa_s->last_ssid = NULL;
+@@ -6295,6 +6298,31 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+ }
+ 
+ 
++static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
++					 const struct wpa_ssid *ssid)
++{
++	struct wpa_radio_work *work, *tmp;
++	struct wpa_radio *radio = wpa_s->radio;
++	struct wpa_connect_work *cwork;
++
++	dl_list_for_each_safe(work, tmp, &radio->work, struct wpa_radio_work,
++			      list) {
++		if (!radio_work_is_connect(work))
++			continue;
++
++		cwork = work->ctx;
++		if (cwork->ssid != ssid)
++			continue;
++
++		wpa_printf(MSG_DEBUG, "Remove radio work '%s'@%p ssid=%s",
++			   work->type, work,
++			   wpa_ssid_txt(ssid->ssid, ssid->ssid_len));
++		work->cb(work, 1);
++		radio_work_free(work);
++	}
++}
++
++
+ static void radio_remove_interface(struct wpa_supplicant *wpa_s)
+ {
+ 	struct wpa_radio *radio = wpa_s->radio;

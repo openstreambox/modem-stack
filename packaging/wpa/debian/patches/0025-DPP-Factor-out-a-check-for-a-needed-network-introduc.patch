@@ -9,7 +9,7 @@ Author: Paul Golmann <mail@pje-web.de>
 Origin: other, matches the hostap development branch series commit
  "DPP: Factor out a check for a needed network introduction" (not yet submitted upstream)
 Forwarded: no
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
  wpa_supplicant/dpp_supplicant.c | 36 +++++++++++++++++++++++++++---------
  wpa_supplicant/dpp_supplicant.h |  2 ++
