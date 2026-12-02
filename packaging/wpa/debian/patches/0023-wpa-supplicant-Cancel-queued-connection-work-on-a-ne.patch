@@ -45,15 +45,15 @@ Origin: other, matches the hostap development branch series commit
 Forwarded: no
 Last-Update: 2026-12-02
 ---
- wpa_supplicant/ctrl_iface.c                 |  16 ++++
- wpa_supplicant/dbus/dbus_new_handlers.c     |  27 ++++++-
+ wpa_supplicant/ctrl_iface.c                 |  16 +++++
+ wpa_supplicant/dbus/dbus_new_handlers.c     |  27 +++++++-
  wpa_supplicant/dbus/dbus_new_handlers.h     |   2 +-
  wpa_supplicant/dbus/dbus_new_handlers_p2p.c |   5 +-
  wpa_supplicant/sme.c                        |   1 +
- wpa_supplicant/wpa_supplicant.c             | 113 ++++++++++++++++++++++++++--
+ wpa_supplicant/wpa_supplicant.c             | 104 +++++++++++++++++++++++++++-
  wpa_supplicant/wpa_supplicant.conf          |   6 ++
  wpa_supplicant/wpa_supplicant_i.h           |   9 +++
- 8 files changed, 166 insertions(+), 13 deletions(-)
+ 8 files changed, 161 insertions(+), 9 deletions(-)
 
 diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
 index bcd67fc..25d597a 100644
@@ -240,31 +240,10 @@ index 7f43216..fa158e2 100644
  #ifdef CONFIG_SAE
  	wpa_s->sme.sae.state = SAE_NOTHING;
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index 0cb237c..75e83d6 100644
+index 5823076..950e61d 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -129,8 +129,9 @@ static void wpas_update_fils_connect_params(struct wpa_supplicant *wpa_s);
- #ifdef CONFIG_OWE
- static void wpas_update_owe_connect_params(struct wpa_supplicant *wpa_s);
- #endif /* CONFIG_OWE */
--static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
--					 const struct wpa_ssid *ssid);
-+static unsigned int radio_remove_pending_connect(
-+	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
-+	bool (*match)(struct wpa_connect_work *cwork, void *ctx), void *ctx);
- 
- 
- #ifdef CONFIG_WEP
-@@ -1203,7 +1204,7 @@ int wpa_supplicant_reload_configuration(struct wpa_supplicant *wpa_s)
- 
- 	/* Connection work must not outlive the networks it refers to */
- 	for (ssid = wpa_s->conf->ssid; ssid; ssid = ssid->next)
--		radio_remove_pending_connect(wpa_s, ssid);
-+		radio_remove_pending_connect(wpa_s, ssid, NULL, NULL);
- 
- 	old_ap_scan = wpa_s->conf->ap_scan;
- 	wpa_config_free(wpa_s->conf);
-@@ -2376,6 +2377,7 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+@@ -2377,6 +2377,7 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
  
  	cwork->bss = bss;
  	cwork->ssid = ssid;
@@ -272,25 +251,7 @@ index 0cb237c..75e83d6 100644
  
  	if (radio_add_work(wpa_s, bss ? bss->freq : 0, "connect", 1,
  			   wpas_start_assoc_cb, cwork) < 0) {
-@@ -4256,7 +4258,7 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
- 	if (!ssid)
- 		return -1;
- 	wpas_notify_network_removed(wpa_s, ssid);
--	radio_remove_pending_connect(wpa_s, ssid);
-+	radio_remove_pending_connect(wpa_s, ssid, NULL, NULL);
- 
- 	if (wpa_s->last_ssid == ssid)
- 		wpa_s->last_ssid = NULL;
-@@ -4338,7 +4340,7 @@ int wpa_supplicant_remove_all_networks(struct wpa_supplicant *wpa_s)
- 		if (wpa_s->last_ssid == remove_ssid)
- 			wpa_s->last_ssid = NULL;
- 		wpas_notify_network_removed(wpa_s, remove_ssid);
--		radio_remove_pending_connect(wpa_s, remove_ssid);
-+		radio_remove_pending_connect(wpa_s, remove_ssid, NULL, NULL);
- 		wpa_config_remove_network(wpa_s->conf, id);
- 	}
- 	return 0;
-@@ -6234,6 +6236,13 @@ static void radio_start_next_work(void *eloop_ctx, void *timeout_ctx)
+@@ -6233,6 +6234,13 @@ static void radio_start_next_work(void *eloop_ctx, void *timeout_ctx)
  	}
  
  	wpa_s = work->wpa_s;
@@ -304,7 +265,7 @@ index 0cb237c..75e83d6 100644
  	os_get_reltime(&now);
  	os_reltime_sub(&now, &work->time, &diff);
  	wpa_dbg(wpa_s, MSG_DEBUG,
-@@ -6304,12 +6313,19 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+@@ -6303,12 +6311,19 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  }
  
  
@@ -326,7 +287,7 @@ index 0cb237c..75e83d6 100644
  
  	dl_list_for_each_safe(work, tmp, &radio->work, struct wpa_radio_work,
  			      list) {
-@@ -6320,11 +6336,94 @@ static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+@@ -6319,11 +6334,94 @@ static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
  		if (cwork->ssid != ssid)
  			continue;
  
@@ -421,6 +382,15 @@ index 0cb237c..75e83d6 100644
  	}
  }
  
+@@ -6342,7 +6440,7 @@ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
+ 				       const struct wpa_ssid *ssid)
+ {
+ 	if (wpa_s->radio)
+-		radio_remove_pending_connect(wpa_s, ssid);
++		radio_remove_pending_connect(wpa_s, ssid, NULL, NULL);
+ }
+ 
+ 
 diff --git a/wpa_supplicant/wpa_supplicant.conf b/wpa_supplicant/wpa_supplicant.conf
 index d63f73c..4105f7d 100644
 --- a/wpa_supplicant/wpa_supplicant.conf
@@ -439,7 +409,7 @@ index d63f73c..4105f7d 100644
  # ignore_broadcast_ssid: SSID broadcast behavior
  # Send empty SSID in beacons and ignore probe request frames that do not
 diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
-index 8bb8672..55d1235 100644
+index 13e8306..f4b4d08 100644
 --- a/wpa_supplicant/wpa_supplicant_i.h
 +++ b/wpa_supplicant/wpa_supplicant_i.h
 @@ -380,6 +380,10 @@ radio_work_pending(struct wpa_supplicant *wpa_s, const char *type);
@@ -453,10 +423,10 @@ index 8bb8672..55d1235 100644
  	struct wpa_bss *bss;
  	struct wpa_ssid *ssid;
  };
-@@ -388,6 +392,10 @@ int wpas_valid_bss_ssid(struct wpa_supplicant *wpa_s, struct wpa_bss *test_bss,
- 			struct wpa_ssid *test_ssid);
- void wpas_connect_work_free(struct wpa_connect_work *cwork);
+@@ -390,6 +394,10 @@ void wpas_connect_work_free(struct wpa_connect_work *cwork);
  void wpas_connect_work_done(struct wpa_supplicant *wpa_s);
+ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
+ 				       const struct wpa_ssid *ssid);
 +void wpas_connect_work_set_bssid(struct wpa_connect_work *cwork,
 +				 const struct wpa_ssid *ssid);
 +void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
@@ -464,7 +434,7 @@ index 8bb8672..55d1235 100644
  
  struct wpa_external_work {
  	unsigned int id;
-@@ -1321,6 +1329,7 @@ struct wpa_supplicant {
+@@ -1323,6 +1331,7 @@ struct wpa_supplicant {
  	unsigned int disable_sa_query:1;
  	unsigned int testing_resend_assoc:1;
  	unsigned int ignore_sae_h2e_only:1;

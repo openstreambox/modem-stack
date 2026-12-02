@@ -19,7 +19,7 @@ CVE-2022-37660.patch
 CVE-2024-5290-lib_engine_trusted_path.patch
 0019-Send-CTRL-EVENT-SIGNAL-CHANGE-message-to-control-int.patch
 0020-Cancel-pending-connect-radio-work-when-network-is-re.patch
-0021-wpa-supplicant-Cancel-pending-connection-work-for-ne.patch
+0021-wpa-supplicant-Cancel-pending-connection-work-for-ev.patch
 0022-wpa-supplicant-Leave-network-BSSID-unchanged-when-pa.patch
 0023-wpa-supplicant-Cancel-queued-connection-work-on-a-ne.patch
 0024-wpa-supplicant-End-temporary-disable-and-reconnect-o.patch

@@ -1,0 +1,136 @@
+Description: wpa_supplicant: Cancel pending connection work for every removed network
+ Connection radio work refers to its network, but only the removal of a
+ single network cancelled the work queued for it. Other paths freed
+ networks while queued connection work could still point to them:
+ removing all networks, reloading the configuration, removing a duplicate
+ network for a new WPS or Interworking credential, clearing WPS networks,
+ DPP reconfiguration and the deletion of a P2P group network on the same
+ interface. When such work started, its network pointer was compared
+ against the current networks. If a network added in the meantime had
+ reused the freed memory, the stale work started a connection with that
+ network, e.g., an explicit roam queued with ROAM continued with
+ whichever network had been added next.
+ .
+ Cancel the connection work of a network in wpas_notify_network_removed(),
+ which all these paths except the configuration reload and the P2P group
+ deletion call before freeing the network, instead of only in
+ wpa_supplicant_remove_network(). The configuration reload and the P2P
+ group deletion free networks without that notification and cancel their
+ work directly.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other, matches the hostap development branch series commit
+ "wpa_supplicant: Cancel pending connection work for every removed network" (not yet submitted upstream)
+Forwarded: no
+Last-Update: 2026-12-02
+---
+ wpa_supplicant/notify.c           |  1 +
+ wpa_supplicant/p2p_supplicant.c   |  1 +
+ wpa_supplicant/wpa_supplicant.c   | 29 ++++++++++++++++++++++++++---
+ wpa_supplicant/wpa_supplicant_i.h |  2 ++
+ 4 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/wpa_supplicant/notify.c b/wpa_supplicant/notify.c
+index 821c916..624ff8a 100644
+--- a/wpa_supplicant/notify.c
++++ b/wpa_supplicant/notify.c
+@@ -382,6 +382,7 @@ void wpas_notify_network_removed(struct wpa_supplicant *wpa_s,
+ {
+ 	if (wpa_s->next_ssid == ssid)
+ 		wpa_s->next_ssid = NULL;
++	wpas_connect_work_network_removed(wpa_s, ssid);
+ 	if (wpa_s->wpa)
+ 		wpa_sm_pmksa_cache_flush(wpa_s->wpa, ssid);
+ 	if (!ssid->p2p_group && wpa_s->global->p2p_group_formation != wpa_s &&
+diff --git a/wpa_supplicant/p2p_supplicant.c b/wpa_supplicant/p2p_supplicant.c
+index ce44dfb..9965865 100644
+--- a/wpa_supplicant/p2p_supplicant.c
++++ b/wpa_supplicant/p2p_supplicant.c
+@@ -1061,6 +1061,7 @@ static int wpas_p2p_group_delete(struct wpa_supplicant *wpa_s,
+ 		 * Likewise, we don't send out network removed signals for such
+ 		 * network objects.
+ 		 */
++		wpas_connect_work_network_removed(wpa_s, ssid);
+ 		wpa_config_remove_network(wpa_s->conf, id);
+ 		wpa_supplicant_clear_status(wpa_s);
+ 		wpa_supplicant_cancel_sched_scan(wpa_s);
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index e0682a1..5823076 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -129,8 +129,6 @@ static void wpas_update_fils_connect_params(struct wpa_supplicant *wpa_s);
+ #ifdef CONFIG_OWE
+ static void wpas_update_owe_connect_params(struct wpa_supplicant *wpa_s);
+ #endif /* CONFIG_OWE */
+-static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+-					 const struct wpa_ssid *ssid);
+ 
+ 
+ #ifdef CONFIG_WEP
+@@ -1142,6 +1140,7 @@ void wpa_supplicant_clear_status(struct wpa_supplicant *wpa_s)
+ int wpa_supplicant_reload_configuration(struct wpa_supplicant *wpa_s)
+ {
+ 	struct wpa_config *conf;
++	struct wpa_ssid *ssid;
+ 	int reconf_ctrl;
+ 	int old_ap_scan;
+ 
+@@ -1200,6 +1199,13 @@ int wpa_supplicant_reload_configuration(struct wpa_supplicant *wpa_s)
+ 	wpa_sm_set_fast_reauth(wpa_s->wpa, wpa_s->conf->fast_reauth);
+ 	rsn_preauth_deinit(wpa_s->wpa);
+ 
++	/*
++	 * The old networks are freed without a removal notification, so cancel
++	 * their connection work here.
++	 */
++	for (ssid = wpa_s->conf->ssid; ssid; ssid = ssid->next)
++		wpas_connect_work_network_removed(wpa_s, ssid);
++
+ 	old_ap_scan = wpa_s->conf->ap_scan;
+ 	wpa_config_free(wpa_s->conf);
+ 	wpa_s->conf = conf;
+@@ -4251,7 +4257,6 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
+ 	if (!ssid)
+ 		return -1;
+ 	wpas_notify_network_removed(wpa_s, ssid);
+-	radio_remove_pending_connect(wpa_s, ssid);
+ 
+ 	if (wpa_s->last_ssid == ssid)
+ 		wpa_s->last_ssid = NULL;
+@@ -6323,6 +6328,24 @@ static void radio_remove_pending_connect(struct wpa_supplicant *wpa_s,
+ }
+ 
+ 
++/**
++ * wpas_connect_work_network_removed - Cancel connection work for a network
++ * @wpa_s: Pointer to wpa_supplicant data
++ * @ssid: Network that is about to be freed
++ *
++ * Connection work refers to its network and must not outlive it. This is
++ * called for each network before it is freed, either through
++ * wpas_notify_network_removed() or directly on paths that free networks
++ * without that notification.
++ */
++void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
++				       const struct wpa_ssid *ssid)
++{
++	if (wpa_s->radio)
++		radio_remove_pending_connect(wpa_s, ssid);
++}
++
++
+ static void radio_remove_interface(struct wpa_supplicant *wpa_s)
+ {
+ 	struct wpa_radio *radio = wpa_s->radio;
+diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
+index 8bb8672..13e8306 100644
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -388,6 +388,8 @@ int wpas_valid_bss_ssid(struct wpa_supplicant *wpa_s, struct wpa_bss *test_bss,
+ 			struct wpa_ssid *test_ssid);
+ void wpas_connect_work_free(struct wpa_connect_work *cwork);
+ void wpas_connect_work_done(struct wpa_supplicant *wpa_s);
++void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
++				       const struct wpa_ssid *ssid);
+ 
+ struct wpa_external_work {
+ 	unsigned int id;
