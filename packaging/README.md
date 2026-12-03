@@ -92,8 +92,9 @@ SetPowerState(ON) is refused outside the disabled and failed states. The plugin 
 radio-on again 30 s, 2 min and 10 min after each failure, each try a new locked operation of at
 most 15 s of command time (`+CFUN?`, `+CFUN=1`, `+CFUN?`), at most three between successful
 activations. The modem stays enabled, so a disable from the host reaches ModemManager as usual,
-and any disable after the cycle ends the tries; one that comes after a try turned the radio on,
-before the module registered, first puts the radio back to low power. It records
+and any disable after the cycle ends the tries. Before registration, a disable restores low
+power if a later try may have turned on a confirmed-low radio. A failed restore readback
+publishes unknown power state. The patch records
 `Forwarded: no`; unit tests are in `src/plugins/fm350gl/tests/`.
 
 [`ci/build-stack.sh`](ci/build-stack.sh) `<amd64|arm64>` rebuilds the **selected**

@@ -324,16 +324,15 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
   radio that is already on changes nothing.
 - After the last try the modem stays enabled without radio until a disable and enable or a
   module restart, the end state of `0005`.
-- A try that turned the radio on leaves a mark until the module registers, a context is
-  activated or a new cycle starts. It counts as turning the radio on only if its first
-  `+CFUN?` read 4 and no registration or activation came while it ran. A disable before then
-  (also one that waited behind the try, or behind other operations queued after it) first
-  puts the radio back to low power with a raw `+CFUN=4`, reads `+CFUN?` and publishes what
-  it reads; the disable then always goes ahead. Without the try the radio would have stayed off, so
-  NetworkManager's WWAN-off (disable, then low power) ends as it would have: the low-power
-  request reads `+CFUN: 4` and succeeds. Once the module has registered, the radio is in use
-  as on any modem and a disable leaves it as it is; the disable checks the registration
-  itself too, in case the registration report came before the try's own `+CFUN?` reply.
+- A failed later `+CFUN=1` may still take effect, so the try reads back `+CFUN?` under the
+  same lock. If the first read returned 4, a confirmed or ambiguous radio-on result leaves
+  a restore mark. A confirmed registration during the try, including during the pre-read,
+  rules out the mark even if registration is subsequently lost. Successful activation
+  also rules it out. A registration, activation or new cycle clears an existing mark.
+- A disable while that mark is set restores low with `+CFUN=4` and publishes the readback,
+  or unknown if it fails. The disable always completes through the parent implementation.
+  When the restore succeeds, NetworkManager's WWAN-off (disable, then low power) can read
+  `+CFUN: 4` and succeed. After registration, a disable leaves the radio as it is.
 - Each try counts once it runs, so a disable that drops a waiting try doesn't use it up.
 - Known limit, unchanged: the plugin has no power-down, so SetPowerState(LOW) is refused
   while the radio is on, and WWAN-off leaves the radio of an FM350 on, as it does today on

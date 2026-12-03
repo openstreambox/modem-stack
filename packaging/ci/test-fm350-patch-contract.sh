@@ -132,20 +132,28 @@ grep -Fq '+    delay = mm_fm350gl_radio_on_later_delay (self->reattach_later_tri
 	fail 'FM350 later radio-on schedule no longer follows the tries already run'
 printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_later_tries++;' ||
 	fail 'FM350 later radio-on tries are no longer counted when they run, so they would never run out'
-# A try that turned the radio on marks it until the module registers; a disable before then puts the
-# radio back to low first, publishes low and always completes the disable.
+# A try that may have left a confirmed-low radio on marks it for a disable before registration.
 printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_in_later = TRUE;' ||
 	fail 'FM350 later radio-on try no longer marks itself as a later try'
-# The mark: set only for a try that read +CFUN: 4 first, saw no registration or activation, and
-# before the unlock (an operation queued behind the try runs inside it).
-grep -A2 -F '+        if (self->reattach_in_later && self->reattach_try_from_low && !self->reattach_cancelled)' "$RESTART_PATCH" |
-	sed -n '2,3p' | tr -d '\n' | grep -Fq '+            self->reattach_try_turned_on = TRUE;         reattach_finish (self);' ||
-	fail 'FM350 later radio-on try no longer marks, before its unlock, a radio it turned on from low'
-printf '%s\n' "$later_lock_ready" | grep -Fq '+    self->reattach_try_from_low = FALSE;' ||
-	fail 'FM350 later radio-on try no longer starts without a confirmed low'
+# Only a confirmed-low try can mark the radio. Keep the registration latch separate from the
+# pre-read, and mark on ambiguous results before a queued operation takes the lock.
+cfun_check_ready=$(awk '/^@@ / { in_check = ($0 ~ / cfun_check_ready \(/) } in_check' "$RESTART_PATCH")
+for want in '+    if (self->reattach_in_later && self->reattach_try_from_low &&' \
+	'+        !self->reattach_try_saw_registration && !self->reattach_cancelled &&' \
+	'+        (state == 1 || error || self->reattach_try_write_failed))' \
+	'+        self->reattach_try_needs_restore = TRUE;'; do
+	printf '%s\n' "$cfun_check_ready" | grep -Fxq "$want" ||
+		fail "FM350 later try no longer marks a confirmed-low radio before unlocking: $want"
+done
+for latch in reattach_try_from_low reattach_try_saw_registration; do
+	printf '%s\n' "$later_lock_ready" | grep -Fxq "+    self->$latch = FALSE;" ||
+		fail "FM350 later radio-on try no longer resets $latch"
+done
 printf '%s\n' "$later_lock_ready" | grep -Fq '+                              (GAsyncReadyCallback) later_cfun_ready,' ||
 	fail 'FM350 later radio-on try no longer reads +CFUN? before its +CFUN=1'
 later_cfun_ready=$(awk '/^\+later_cfun_ready \(/,/^\+}/' "$RESTART_PATCH")
+printf '%s\n' "$later_cfun_ready" | grep -Fxq '+        state = G_MAXUINT;' ||
+	fail 'FM350 later try treats a failed pre-read as a known state'
 printf '%s\n' "$later_cfun_ready" | grep -A5 -F '+    if (state == 1) {' | tr -d '\n' |
 	grep -Fq '+        reattach_finish (self);+        return;' ||
 	fail 'FM350 later radio-on try no longer stops when the radio already reads on'
@@ -158,23 +166,26 @@ grep -Fq '+    gssize operation_id = self->reattach_operation_id;' "$RESTART_PAT
 	grep -Fq '+        mm_base_modem_operation_unlock (MM_BASE_MODEM (self), operation_id);' ||
 	fail 'FM350 plugin no longer clears its lock id before it hands the lock back'
 registration_changed=$(awk '/^\+registration_changed \(/,/^\+}/' "$RESTART_PATCH")
-for want in '    if (!registered (self))' '    self->reattach_try_from_low = FALSE;' '    self->reattach_try_turned_on = FALSE;'; do
+for want in '    self->reattach_try_saw_registration = TRUE;' '    self->reattach_try_needs_restore = FALSE;'; do
 	printf '%s\n' "$registration_changed" | grep -Fxq "+$want" ||
 		fail "FM350 registration no longer clears the radio-on mark: $want"
 done
+printf '%s\n' "$registration_changed" | grep -A1 -Fx '+    if (!registered (self))' |
+	tail -1 | grep -Fxq '+        return;' ||
+	fail 'FM350 registration callback no longer leaves the restore mark on unregistered updates'
 grep -Fxq '+    return mm_modem_3gpp_registration_state_is_registered (registration);' "$RESTART_PATCH" ||
 	fail 'FM350 registration check no longer reads the 3GPP registration'
 grep -Fq '+    g_signal_connect (self, "notify::" MM_IFACE_MODEM_3GPP_REGISTRATION_STATE,' "$RESTART_PATCH" ||
 	fail 'FM350 plugin no longer watches the registration for the radio-on mark'
 grep -A1 -F '+    self->reattach_later_tries = 0;' "$RESTART_PATCH" |
-	grep -Fq '+    self->reattach_try_turned_on = FALSE;' ||
+	grep -Fq '+    self->reattach_try_needs_restore = FALSE;' ||
 	fail 'FM350 radio-on mark is no longer cleared by an activation'
 grep -A1 -F '         self->reattach_deferrals = 0;' "$RESTART_PATCH" |
-	grep -Fq '+        self->reattach_try_turned_on = FALSE;' ||
+	grep -Fq '+        self->reattach_try_needs_restore = FALSE;' ||
 	fail 'FM350 radio-on mark is no longer cleared when a new cycle starts'
-printf '%s\n' "$modem_disable" | grep -Fq '+    if (!fm350->reattach_try_turned_on || registered (fm350)) {' ||
+printf '%s\n' "$modem_disable" | grep -Fq '+    if (!fm350->reattach_try_needs_restore || registered (fm350)) {' ||
 	fail 'FM350 disable no longer restores low only for a radio-on mark on an unregistered modem'
-[ "$(printf '%s\n' "$modem_disable" | grep -Fc 'fm350->reattach_try_turned_on = FALSE;')" -eq 2 ] ||
+[ "$(printf '%s\n' "$modem_disable" | grep -Fc 'fm350->reattach_try_needs_restore = FALSE;')" -eq 2 ] ||
 	fail 'FM350 disable no longer clears the radio-on mark on both paths'
 printf '%s\n' "$modem_disable" | grep -Fq '+                              "+CFUN=4",' ||
 	fail 'FM350 disable after a try no longer puts the radio back to low power'
@@ -186,7 +197,15 @@ printf '%s\n' "$low_ready" | grep -Fq '+                              (GAsyncRea
 	fail 'FM350 disable after a try no longer reads the radio back after +CFUN=4'
 printf '%s\n' "$check_ready" | grep -Fq '+        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), mm_fm350gl_power_state_from_cfun (state));' ||
 	fail 'FM350 disable after a try no longer publishes the radio state it read'
-printf '%s\n' "$check_ready" | grep -Fq '+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);' ||
+printf '%s\n' "$check_ready" | grep -Fxq '+        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), MM_MODEM_POWER_STATE_UNKNOWN);' ||
+	fail 'FM350 disable keeps a stale power state if the restore readback fails'
+printf '%s\n' "$check_ready" | awk '
+	$0 == "+    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);" {
+		found = (previous == "+    }")
+	}
+	$0 != "+" { previous = $0 }
+	END { exit !found }
+' ||
 	fail 'FM350 disable after a try no longer completes the disable'
 if printf '%s\n%s\n' "$low_ready" "$check_ready" | grep -Eq '^\+.*[^_[:alnum:]]return[^_[:alnum:]]'; then
 	fail 'FM350 disable after a try can return without completing the disable'
