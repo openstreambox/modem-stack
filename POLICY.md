@@ -59,12 +59,17 @@ Requirement 3 is an independent review, with the fork owner's merge into the rel
 as the sign-off. It is retired when upstream ModemManager or the module firmware handles
 the refusal.
 
+`0006-fm350gl-retry-the-radio-on-later-when-it-stays-off.patch` (2026-12-01) extends that
+cycle and is carried under the same waiver, on the same terms: if `+CFUN=1` fails twice after
+the cycle, the plugin tries the radio-on again up to three times, later and under the operation
+lock each time, while the modem stays enabled. Requirement 1 is the ADR, section 2.5.
+
 ## 2. Upstream-contribution-first
 
 For anything that is genuinely a modem-support improvement — udev rules, ModemManager
 plugins, device quirks, port-type hints — **the contribution goes upstream first**, except
 for the dated FM350-GL owner exception and the openstreambox release-line waivers for patches
-`0004` and `0005`, all recorded in §1.
+`0004` and `0005` (with its extension `0006`), all recorded in §1.
 
 - New device support, mode-switch quirks, and plugin changes are proposed to upstream
   ModemManager / the Debian packaging, not accreted as local carry.

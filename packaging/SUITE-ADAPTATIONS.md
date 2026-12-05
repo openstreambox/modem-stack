@@ -14,7 +14,7 @@ libqrtr-glib carry zero source patches. ModemManager carries only the project-ow
 three-patch BELABOX-derived FM350-GL series documented in
 [`ADR-FM350-RNDIS-BEARER.md`](../docs/adr/ADR-FM350-RNDIS-BEARER.md) and
 [`POLICY.md`](../POLICY.md), plus the fork's generic registration-parser fix `0004` and its
-FM350-GL radio cycle `0005`.
+FM350-GL radio cycle `0005` with its extension `0006`.
 
 That pinned packaging is **sid packaging, and sid is ahead of trixie** — so it does not build
 unmodified here either. A small set of **packaging-metadata** adaptations is applied, limited
@@ -150,7 +150,7 @@ Two meson flags in `override_dh_auto_configure` (companions to adaptation 2):
 
 ## ModemManager — approved FM350-GL source patch series
 
-`ModemManager/debian/patches/series` carries five patches against the pinned
+`ModemManager/debian/patches/series` carries six patches against the pinned
 ModemManager 1.24.2 source, the first three of them BELABOX-derived:
 
 1. A 1.24-native forward-port of BELABOX's FM350-GL USB/RNDIS bearer and `+GTACT` mode
@@ -168,6 +168,9 @@ ModemManager 1.24.2 source, the first three of them BELABOX-derived:
 5. An fm350gl radio cycle (`+CFUN=4`, `+CFUN=1`, checked with `+CFUN?`) after the module refuses its
    attach context with `+CME ERROR: 5847`, bounded and under the operation lock, with unit
    tests (openstreambox fork carry, see below).
+6. If the radio stays off after that cycle, up to three later radio-on tries, each under the
+   operation lock, while the modem stays enabled, with unit tests (openstreambox fork carry,
+   extends patch 5).
 
 All three retain BELABOX author `rationalsa <belaboxproject@gmail.com>` and record
 `Forwarded: no`. The project owner approved this exact carry on 2026-08-22 under the narrow
@@ -181,7 +184,8 @@ in these patterns.
 
 Patch 5 is also the fork's own change, carried under its own release-line waiver in
 `POLICY.md` §1. It records `Forwarded: no` and is retired once upstream ModemManager or the
-module firmware handles the refusal.
+module firmware handles the refusal. Patch 6 extends patch 5 under the same waiver and is
+retired with it.
 
 ## One CI-side trixie change that is NOT a packaging adaptation
 
@@ -193,7 +197,7 @@ This is test-harness plumbing, not a `debian/` deviation, and no source recipe r
 
 | Source        | `debian/control`                                   | `debian/rules`            | Source patches |
 |---------------|----------------------------------------------------|---------------------------|----------------|
-| ModemManager  | GI swap; debhelper `13.11.6`→`13.11.4`; `systemd-dev`→`udev` | +2 meson install-dir pins | 3-patch FM350-GL series + `0004` and `0005` above |
+| ModemManager  | GI swap; debhelper `13.11.6`→`13.11.4`; `systemd-dev`→`udev` | +2 meson install-dir pins | 3-patch FM350-GL series + `0004`, `0005` and `0006` above |
 | libmbim       | GI swap                                             | (pristine)                | none |
 | libqmi        | GI swap                                             | (pristine)                | none |
 | libqrtr-glib  | GI swap                                             | (pristine)                | none |

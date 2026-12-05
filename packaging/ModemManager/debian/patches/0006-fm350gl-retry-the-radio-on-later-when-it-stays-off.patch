@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paul Golmann <mail@pje-web.de>
+Date: Tue, 1 Dec 2026 05:00:00 +0100
+Subject: [PATCH] fm350gl: try the radio-on again later when the radio stays
+ off after the cycle
+
+Description: Try the radio-on again later when the radio stays off
+ If both +CFUN=1 tries after the radio cycle fail, the modem stays enabled
+ with the radio off, and nothing in ModemManager powers it up: Enable on an
+ enabled modem returns without a command, and SetPowerState(ON) is refused
+ outside the disabled and failed states.
+ .
+ The cycle still releases the operation lock after its two tries (27 s at
+ most). The radio-on is then tried again 30 s, 2 min and 10 min after each
+ failure, every try a new locked operation of at most 15 s of command time:
+ +CFUN? (a radio that already reads on needs nothing more), one +CFUN=1,
+ then +CFUN? must read 1. At most three tries between successful
+ activations, counted when they run; an activation, even one that lands
+ while a try holds the lock, ends them. The modem stays enabled throughout,
+ so a disable from the host reaches ModemManager as usual; any disable after
+ the cycle ends the tries and drops a waiting one, also when a failed
+ Bearer.Connect has lifted the disabled modem back to "enabled". A failed later write still gets a bounded +CFUN? check. A try
+ that may have turned a confirmed-low radio on leaves a restore mark unless
+ the module registered or activated a context during the try. Registration
+ is latched separately from the pre-read. With the radio confirmed low the
+ try first publishes the registration as unknown: the module answers
+ +CFUN=4 with a +CREG: 4 report only, so the PS and EPS registration would
+ still read home from before the cycle and a registration after the
+ radio-on would not show as a change. A disable before registration
+ restores low with +CFUN=4 and publishes the readback (or unknown if it
+ fails), then completes normally. ModemManager publishes a registration
+ only after it has reloaded the operator, so a disable in the moment
+ between the module's registration report and that reload restores low
+ too; the modem then ends disabled at low power, and the next enable
+ powers the radio up. The try drops no connected bearer
+ because the radio was off. After the final failed try the modem still
+ needs a disable and enable or a module restart.
+ .
+ Known limit, unchanged by this patch: the plugin has no power-down, so on a
+ modem whose radio is on, low power is refused and a host's radio-off
+ leaves the radio on. A direct low-power request, without a disable before
+ it, is refused the same way right after a try.
+ .
+ A managed disable and enable was considered instead of the tries: it shows
+ the modem as disabled for a few seconds, NetworkManager skips a radio-off
+ request in that window, and the enable would then power the radio up.
+ .
+ Not offered upstream yet.
+Author: Paul Golmann <mail@pje-web.de>
+Forwarded: no
+Last-Update: 2026-12-05
+
+See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.5, for the design and the
+simulated runs.
+---
+ src/plugins/fm350gl/mm-broadband-modem-fm350gl.c | 379 +++++++++++++++++--
+ src/plugins/fm350gl/mm-broadband-modem-fm350gl.h |  11 +
+ src/plugins/fm350gl/mm-modem-helpers-fm350gl.c   |  23 ++
+ src/plugins/fm350gl/mm-modem-helpers-fm350gl.h   |  13 +
+ .../fm350gl/tests/test-modem-helpers-fm350gl.c   |  24 ++
+ 5 files changed, 427 insertions(+), 23 deletions(-)
+
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+index 689ba42..9fd2e94 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+@@ -298,13 +298,29 @@ create_bearer (MMIfaceModem        *self,
+  *   for this plugin, and its power-up is the same plain +CFUN=1 (no FCC
+  *   unlock path), but it would trust the cached "on" if its own state read
+  *   failed and skip the command. +CFUN? must then read 1. The whole cycle,
+- *   retries included, runs inside one locked operation of at most 27 s. If
+- *   the radio still isn't on after RADIO_ON_TRIES tries, the published power
+- *   state becomes what was observed (low on +CFUN: 4, off on 0, unknown when
+- *   it couldn't be read) and the plugin stops. The modem then stays without
+- *   radio until it is disabled and enabled again or the module restarts:
+- *   the same end state as without this patch (no data), only reached by two
+- *   failed +CFUN=1 in a row.
++ *   retries included, runs inside one locked operation of at most 27 s.
++ * - If the radio still isn't on after RADIO_ON_TRIES tries, the published
++ *   power state becomes what was observed (low on +CFUN: 4, off on 0,
++ *   unknown when it couldn't be read) and the lock is released. An enabled
++ *   modem ignores Enable and refuses SetPowerState(ON), so nothing else
++ *   would power the radio up while it stays enabled. The radio-on is tried
++ *   again later, each try a new locked operation of at most 15 s of
++ *   command time (+CFUN?, one +CFUN=1, +CFUN?), at growing intervals
++ *   between successful activations. A try counts once it runs.
++ *   The modem stays enabled throughout, so a disable from the
++ *   host reaches ModemManager as usual; any disable after the cycle, or the
++ *   modem no longer being enabled and valid, ends the later tries, even if
++ *   a failed connection attempt has lifted a disabled modem back to
++ *   "enabled". A try that may have turned a confirmed-low radio on leaves
++ *   a mark unless the module registers or activates a context; the try
++ *   publishes the registration as unknown first, so a registration from
++ *   before the cycle can't count. A disable while marked first puts the
++ *   radio back to low power (+CFUN=4, checked with +CFUN?), so the radio
++ *   ends as low as it would have without the try, whatever ran in
++ *   between. The tries never drop anything: no bearer can be connected
++ *   while the radio is off. After the last one the
++ *   modem stays without radio until it is disabled and enabled again or the
++ *   module restarts: no data, as without this patch, but unregistered.
+  * - It only runs on a modem that is registered: a disable resets the
+  *   registration, so a cycle still queued then does nothing.
+  * - Everything stops once the modem is being removed (its cancellable is
+@@ -327,6 +343,7 @@ create_bearer (MMIfaceModem        *self,
+ static void     radio_on          (MMBroadbandModemFm350gl *self);
+ static gboolean radio_on_retry_cb (MMBroadbandModemFm350gl *self);
+ static gboolean reattach_cb       (MMBroadbandModemFm350gl *self);
++static gboolean later_cb          (MMBroadbandModemFm350gl *self);
+
+ typedef struct {
+     guint connected;
+@@ -412,9 +429,13 @@ schedule (MMBroadbandModemFm350gl *self,
+ static void
+ unlock (MMBroadbandModemFm350gl *self)
+ {
+-    if (self->reattach_operation_id >= 0) {
+-        mm_base_modem_operation_unlock (MM_BASE_MODEM (self), self->reattach_operation_id);
++    gssize operation_id = self->reattach_operation_id;
++
++    /* Cleared first: an operation queued behind this one runs inside the
++     * unlock and must see the lock as no longer ours. */
++    if (operation_id >= 0) {
+         self->reattach_operation_id = -1;
++        mm_base_modem_operation_unlock (MM_BASE_MODEM (self), operation_id);
+     }
+ }
+
+@@ -422,6 +443,7 @@ unlock (MMBroadbandModemFm350gl *self)
+ static void
+ reattach_finish (MMBroadbandModemFm350gl *self)
+ {
++    self->reattach_in_later = FALSE;
+     unlock (self);
+     self->reattach_pending = FALSE;
+ }
+@@ -447,23 +469,49 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
+                  MMModemPowerState        observed,
+                  const gchar             *reason)
+ {
++    guint delay;
++
+     if (stopping (self)) {
+         reattach_finish (self);
+         return;
+     }
+
+-    if (self->reattach_radio_on_tries < RADIO_ON_TRIES) {
++    if (!self->reattach_in_later && self->reattach_radio_on_tries < RADIO_ON_TRIES) {
+         mm_obj_warn (self, "radio not back on (try %u of %u), retrying in %us: %s",
+                      self->reattach_radio_on_tries, RADIO_ON_TRIES, RADIO_ON_RETRY_SECS, reason);
+         schedule (self, RADIO_ON_RETRY_SECS, (GSourceFunc) radio_on_retry_cb);
+         return;
+     }
+
+-    mm_obj_warn (self, "radio not back on after %u tries (%s); power state set to %s; "
+-                 "a disable and enable, or a module restart, turns it on",
+-                 self->reattach_radio_on_tries, reason, mm_modem_power_state_get_string (observed));
+     publish_power_state (self, observed);
+-    reattach_finish (self);
++    if (self->reattach_cancelled) {
++        mm_obj_msg (self, "radio not back on (%s); power state set to %s; no later try: "
++                    "the context was activated meanwhile",
++                    reason, mm_modem_power_state_get_string (observed));
++        reattach_finish (self);
++        return;
++    }
++    delay = mm_fm350gl_radio_on_later_delay (self->reattach_later_tries);
++    if (!delay) {
++        mm_obj_warn (self, "radio not back on (%s); power state set to %s; "
++                     "a disable and enable, or a module restart, turns it on",
++                     reason, mm_modem_power_state_get_string (observed));
++        reattach_finish (self);
++        return;
++    }
++
++    /* Release the lock, so whatever queued behind the cycle runs, and try
++     * again later under the lock. The cycle stays pending until then. The
++     * flag is cleared before the unlock: a disable queued behind the cycle
++     * runs inside it. */
++    mm_obj_warn (self, "radio not back on (%s); power state set to %s; "
++                 "trying again in %us (%u of %u)",
++                 reason, mm_modem_power_state_get_string (observed), delay,
++                 self->reattach_later_tries + 1, MM_FM350GL_RADIO_ON_LATER_TRIES);
++    self->reattach_disable_seen = FALSE;
++    self->reattach_in_later = FALSE;
++    schedule (self, delay, (GSourceFunc) later_cb);
++    unlock (self);
+ }
+
+ static void
+@@ -473,11 +521,21 @@ cfun_check_ready (MMBaseModem             *modem,
+ {
+     const gchar       *response;
+     g_autoptr(GError)  error = NULL;
+-    guint              state = 0;
++    guint              state;
+
+     self->reattach_at_in_flight = FALSE;
+     response = mm_base_modem_at_command_finish (modem, res, &error);
+-    if (response && mm_3gpp_parse_cfun_query_response (response, &state, &error) && state == 1) {
++    if (!response || !mm_3gpp_parse_cfun_query_response (response, &state, &error))
++        state = G_MAXUINT;
++
++    /* A failed write may take effect even after this read. Keep enough
++     * information for a queued disable, which can run inside unlock(). */
++    if (self->reattach_in_later && self->reattach_try_from_low &&
++        !self->reattach_try_saw_registration && !self->reattach_cancelled &&
++        (state == 1 || error || self->reattach_try_write_failed))
++        self->reattach_try_needs_restore = TRUE;
++
++    if (state == 1) {
+         mm_obj_msg (self, "radio back on; the module attaches again with the attach context as now defined");
+         publish_power_state (self, MM_MODEM_POWER_STATE_ON);
+         reattach_finish (self);
+@@ -489,11 +547,7 @@ cfun_check_ready (MMBaseModem             *modem,
+     else {
+         g_autofree gchar *reason = g_strdup_printf ("+CFUN? reads %u", state);
+
+-        /* The generic power-state reading: 4 is low, 0 is off. */
+-        radio_on_failed (self,
+-                         state == 4 ? MM_MODEM_POWER_STATE_LOW :
+-                         state == 0 ? MM_MODEM_POWER_STATE_OFF : MM_MODEM_POWER_STATE_UNKNOWN,
+-                         reason);
++        radio_on_failed (self, mm_fm350gl_power_state_from_cfun (state), reason);
+     }
+ }
+
+@@ -505,7 +559,8 @@ power_on_ready (MMBaseModem             *modem,
+     g_autoptr(GError) error = NULL;
+
+     self->reattach_at_in_flight = FALSE;
+-    if (!mm_base_modem_at_command_finish (modem, res, &error)) {
++    self->reattach_try_write_failed = !mm_base_modem_at_command_finish (modem, res, &error);
++    if (self->reattach_try_write_failed && !self->reattach_in_later) {
+         radio_on_failed (self, MM_MODEM_POWER_STATE_UNKNOWN, error->message);
+         return;
+     }
+@@ -514,6 +569,9 @@ power_on_ready (MMBaseModem             *modem,
+         return;
+     }
+
++    if (self->reattach_try_write_failed)
++        mm_obj_dbg (self, "later radio-on write failed, checking the radio state: %s", error->message);
++
+     self->reattach_at_in_flight = TRUE;
+     mm_base_modem_at_command (MM_BASE_MODEM (self),
+                               "+CFUN?",
+@@ -676,6 +734,153 @@ reattach_cb (MMBroadbandModemFm350gl *self)
+     return G_SOURCE_REMOVE;
+ }
+
++/*****************************************************************************/
++/* Later radio-on tries, when the radio stayed off after a cycle */
++
++/* Why the radio-on can't be tried now, or NULL. */
++static const gchar *
++later_blocker (MMBroadbandModemFm350gl *self)
++{
++    MMModemState state = MM_MODEM_STATE_UNKNOWN;
++
++    if (stopping (self))
++        return "modem is going away";
++    /* A disable counts even if the state reads enabled again: a failed
++     * Bearer.Connect on a disabled modem can lift it to enabled without an
++     * enable. */
++    if (self->reattach_disable_seen)
++        return "the modem was disabled meanwhile";
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    if (!mm_base_modem_get_valid (MM_BASE_MODEM (self)) || state < MM_MODEM_STATE_ENABLED)
++        return mm_modem_state_get_string (state);
++    return NULL;
++}
++
++/* With the radio confirmed low the module isn't registered, whatever
++ * ModemManager still holds: this module answers +CFUN=4 with a +CREG: 4
++ * report only, so the PS and EPS registration stay home while the radio is
++ * low, and a registration after the radio-on changes nothing. Published as
++ * unknown, which is what the module reads with the radio low, that
++ * registration is a change again: it clears the try's mark, and a disable
++ * reads the module's registration, not the one from before the cycle. */
++static void
++registration_unknown_while_low (MMBroadbandModemFm350gl *self)
++{
++    MMIfaceModem3gpp *modem_3gpp = MM_IFACE_MODEM_3GPP (self);
++
++    mm_iface_modem_3gpp_update_cs_registration_state  (modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE);
++    mm_iface_modem_3gpp_update_ps_registration_state  (modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE);
++    mm_iface_modem_3gpp_update_eps_registration_state (modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE);
++    mm_iface_modem_3gpp_update_5gs_registration_state (modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE);
++    mm_iface_modem_3gpp_apply_deferred_registration_state (modem_3gpp);
++}
++
++/* A radio that already reads on was turned on by something else (a late
++ * effect of the cycle's own commands): nothing to do, and nothing for a
++ * disable to undo. */
++static void
++later_cfun_ready (MMBaseModem             *modem,
++                  GAsyncResult            *res,
++                  MMBroadbandModemFm350gl *self)
++{
++    const gchar *response;
++    guint        state = 0;
++
++    self->reattach_at_in_flight = FALSE;
++    if (stopping (self)) {
++        reattach_finish (self);
++        return;
++    }
++    response = mm_base_modem_at_command_finish (modem, res, NULL);
++    if (!response || !mm_3gpp_parse_cfun_query_response (response, &state, NULL))
++        state = G_MAXUINT;
++    if (state == 1) {
++        mm_obj_msg (self, "radio already back on (later try %u of %u not needed)",
++                    self->reattach_later_tries, MM_FM350GL_RADIO_ON_LATER_TRIES);
++        publish_power_state (self, MM_MODEM_POWER_STATE_ON);
++        reattach_finish (self);
++        return;
++    }
++
++    /* Only a radio confirmed low is one this try can be said to turn on. */
++    self->reattach_try_from_low = (state == 4);
++    if (self->reattach_try_from_low)
++        registration_unknown_while_low (self);
++
++    mm_obj_msg (self, "turning the radio on again (later try %u of %u)",
++                self->reattach_later_tries, MM_FM350GL_RADIO_ON_LATER_TRIES);
++    radio_on (self);
++}
++
++static void
++later_lock_ready (MMBaseModem             *modem,
++                  GAsyncResult            *res,
++                  MMBroadbandModemFm350gl *self)
++{
++    g_autoptr(GError)  error = NULL;
++    const gchar       *why;
++
++    self->reattach_operation_id = mm_base_modem_operation_lock_finish (modem, res, &error);
++    if (self->reattach_operation_id < 0) {
++        mm_obj_msg (self, "not turning the radio on again: %s", error->message);
++        self->reattach_pending = FALSE;
++        return;
++    }
++
++    if (self->reattach_cancelled) {
++        mm_obj_msg (self, "not turning the radio on again: the context was activated meanwhile");
++        reattach_finish (self);
++        return;
++    }
++
++    why = later_blocker (self);
++    if (why) {
++        mm_obj_msg (self, "not turning the radio on again: %s", why);
++        reattach_finish (self);
++        return;
++    }
++
++    self->reattach_later_tries++;
++    self->reattach_in_later = TRUE;
++    self->reattach_try_from_low = FALSE;
++    self->reattach_try_saw_registration = FALSE;
++    self->reattach_at_in_flight = TRUE;
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CFUN?",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) later_cfun_ready,
++                              self);
++}
++
++static gboolean
++later_cb (MMBroadbandModemFm350gl *self)
++{
++    const gchar *why;
++
++    self->reattach_source_id = 0;
++    if (self->reattach_cancelled) {
++        self->reattach_pending = FALSE;
++        return G_SOURCE_REMOVE;
++    }
++
++    why = later_blocker (self);
++    if (why) {
++        mm_obj_msg (self, "not turning the radio on again: %s", why);
++        self->reattach_pending = FALSE;
++        return G_SOURCE_REMOVE;
++    }
++
++    mm_base_modem_operation_lock (MM_BASE_MODEM (self),
++                                  MM_BASE_MODEM_OPERATION_PRIORITY_DEFAULT,
++                                  "fm350gl radio-on retry",
++                                  (GAsyncReadyCallback) later_lock_ready,
++                                  self);
++    return G_SOURCE_REMOVE;
++}
++
++/*****************************************************************************/
++
+ void
+ mm_broadband_modem_fm350gl_attach_refused (MMBroadbandModemFm350gl *self,
+                                            guint                    cid)
+@@ -701,6 +906,7 @@ mm_broadband_modem_fm350gl_attach_refused (MMBroadbandModemFm350gl *self,
+         self->reattach_pending = TRUE;
+         self->reattach_cancelled = FALSE;
+         self->reattach_deferrals = 0;
++        self->reattach_try_needs_restore = FALSE;
+         schedule (self, REATTACH_DELAY_SECS, (GSourceFunc) reattach_cb);
+         return;
+     case MM_FM350GL_REATTACH_SKIP_EXHAUSTED:
+@@ -735,11 +941,17 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
+             self->reattach_pending = FALSE;
+         } else
+             self->reattach_cancelled = TRUE;
+-        mm_obj_msg (self, "context activated; radio cycle cancelled");
++        mm_obj_msg (self, "context activated; radio cycle or later radio-on try cancelled");
++    } else if (self->reattach_pending) {
++        /* A cycle or try holding the lock can't be stopped, but it
++         * schedules no later try once it ends. */
++        self->reattach_cancelled = TRUE;
+     }
+     if (self->reattach_cycles > 0)
+         mm_obj_msg (self, "context activated after %u radio cycle(s)", self->reattach_cycles);
+     self->reattach_cycles = 0;
++    self->reattach_later_tries = 0;
++    self->reattach_try_needs_restore = FALSE;
+     self->reattach_exhausted_logged = FALSE;
+ }
+
+@@ -782,10 +994,128 @@ iface_modem_init (MMIfaceModemInterface *iface)
+     iface->create_bearer_finish = create_bearer_finish;
+ }
+
++static gboolean
++registered (MMBroadbandModemFm350gl *self)
++{
++    MMModem3gppRegistrationState registration = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
++
++    g_object_get (self, MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &registration, NULL);
++    return mm_modem_3gpp_registration_state_is_registered (registration);
++}
++
++typedef struct {
++    GCancellable        *cancellable;
++    GAsyncReadyCallback  callback;
++    gpointer             user_data;
++} DisableContext;
++
++static void
++disable_after_radio_check_ready (MMBaseModem    *self,
++                                 GAsyncResult   *res,
++                                 DisableContext *ctx)
++{
++    const gchar       *response;
++    g_autoptr(GError)  error = NULL;
++    guint              state = 0;
++
++    /* Publish what the module reports, whatever it is; the disable
++     * always goes ahead. */
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (response && mm_3gpp_parse_cfun_query_response (response, &state, &error))
++        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), mm_fm350gl_power_state_from_cfun (state));
++    else {
++        mm_obj_warn (self, "couldn't read the radio state before disabling: %s", error->message);
++        publish_power_state (MM_BROADBAND_MODEM_FM350GL (self), MM_MODEM_POWER_STATE_UNKNOWN);
++    }
++
++    MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, ctx->cancellable, ctx->callback, ctx->user_data);
++    g_clear_object (&ctx->cancellable);
++    g_slice_free (DisableContext, ctx);
++}
++
++static void
++disable_after_radio_low_ready (MMBaseModem    *self,
++                               GAsyncResult   *res,
++                               DisableContext *ctx)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "couldn't put the radio back to low power before disabling: %s", error->message);
++    mm_base_modem_at_command (self,
++                              "+CFUN?",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) disable_after_radio_check_ready,
++                              ctx);
++}
++
++/* Every disable, also one queued behind the cycle, ends the later
++ * radio-on tries. It runs with the operation lock held, so no cycle or try
++ * holds it now; a waiting timer is dropped, so it can't hold back a cycle
++ * after the next enable. A disable while a try's radio-on is still marked
++ * (the module hasn't registered since) first puts the radio back to low
++ * power: without the try it would have stayed off, and the low-power
++ * request a host sends after disabling (the plugin has no power-down) then
++ * reads it as low. */
++static void
++modem_disable (MMBaseModem         *self,
++               GCancellable        *cancellable,
++               GAsyncReadyCallback  callback,
++               gpointer             user_data)
++{
++    MMBroadbandModemFm350gl *fm350 = MM_BROADBAND_MODEM_FM350GL (self);
++    DisableContext          *ctx;
++
++    fm350->reattach_disable_seen = TRUE;
++    if (fm350->reattach_pending && fm350->reattach_operation_id < 0 && fm350->reattach_source_id) {
++        g_source_remove (fm350->reattach_source_id);
++        fm350->reattach_source_id = 0;
++        fm350->reattach_pending = FALSE;
++        mm_obj_msg (fm350, "modem disabled; radio cycle or later radio-on try dropped");
++    }
++    if (!fm350->reattach_try_needs_restore || registered (fm350)) {
++        fm350->reattach_try_needs_restore = FALSE;
++        MM_BASE_MODEM_CLASS (mm_broadband_modem_fm350gl_parent_class)->disable (self, cancellable, callback, user_data);
++        return;
++    }
++
++    fm350->reattach_try_needs_restore = FALSE;
++    mm_obj_msg (fm350, "disable before the module registered after a radio-on try; restoring low power");
++    ctx = g_slice_new0 (DisableContext);
++    ctx->cancellable = cancellable ? g_object_ref (cancellable) : NULL;
++    ctx->callback = callback;
++    ctx->user_data = user_data;
++    mm_base_modem_at_command (self,
++                              "+CFUN=4",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) disable_after_radio_low_ready,
++                              ctx);
++}
++
++/* Once the module registers, the radio is in use as on any modem: a later
++ * disable leaves it as it is. */
++static void
++registration_changed (GObject    *object,
++                      GParamSpec *pspec,
++                      gpointer    user_data)
++{
++    MMBroadbandModemFm350gl *self = MM_BROADBAND_MODEM_FM350GL (object);
++
++    if (!registered (self))
++        return;
++    /* A pending pre-read must not undo registration seen during this try. */
++    self->reattach_try_saw_registration = TRUE;
++    self->reattach_try_needs_restore = FALSE;
++}
++
+ static void
+ mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
+ {
+     self->reattach_operation_id = -1;
++    g_signal_connect (self, "notify::" MM_IFACE_MODEM_3GPP_REGISTRATION_STATE,
++                      G_CALLBACK (registration_changed), NULL);
+ }
+
+ static void
+@@ -811,9 +1141,12 @@ static void
+ mm_broadband_modem_fm350gl_class_init (MMBroadbandModemFm350glClass *klass)
+ {
+     GObjectClass          *object_class = G_OBJECT_CLASS (klass);
++    MMBaseModemClass      *base_modem_class = MM_BASE_MODEM_CLASS (klass);
+     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
+
+     object_class->dispose = dispose;
++    /* disable_finish stays the parent's: the task is the parent's. */
++    base_modem_class->disable = modem_disable;
+
+     broadband_modem_class->enabling_modem_init = enabling_modem_init;
+ }
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+index 4aaece3..e44962d 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+@@ -34,6 +34,17 @@ struct _MMBroadbandModemFm350gl {
+     gboolean reattach_exhausted_logged;
+     guint    reattach_radio_on_tries;
+     guint    reattach_deferrals;
++    guint    reattach_later_tries;
++    /* The current locked operation is a later radio-on try. */
++    gboolean reattach_in_later;
++    /* A disable ran since the later tries were scheduled. */
++    gboolean reattach_disable_seen;
++    /* A later try may have left a previously low radio on. */
++    gboolean reattach_try_needs_restore;
++    /* The current later try read +CFUN: 4 before its +CFUN=1. */
++    gboolean reattach_try_from_low;
++    gboolean reattach_try_saw_registration;
++    gboolean reattach_try_write_failed;
+     guint    reattach_source_id;
+     gssize   reattach_operation_id;
+     gboolean reattach_at_in_flight;
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+index dd330c6..43abb9f 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+@@ -562,3 +562,26 @@ mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision)
+         g_assert_not_reached ();
+     }
+ }
++
++guint
++mm_fm350gl_radio_on_later_delay (guint done)
++{
++    static const guint delays[MM_FM350GL_RADIO_ON_LATER_TRIES] = { 30, 120, 600 };
++
++    return (done < MM_FM350GL_RADIO_ON_LATER_TRIES) ? delays[done] : 0;
++}
++
++MMModemPowerState
++mm_fm350gl_power_state_from_cfun (guint cfun)
++{
++    switch (cfun) {
++    case 1:
++        return MM_MODEM_POWER_STATE_ON;
++    case 4:
++        return MM_MODEM_POWER_STATE_LOW;
++    case 0:
++        return MM_MODEM_POWER_STATE_OFF;
++    default:
++        return MM_MODEM_POWER_STATE_UNKNOWN;
++    }
++}
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+index 99e3d15..d20e5cd 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+@@ -86,4 +86,17 @@ MMFm350glReattachDecision mm_fm350gl_reattach_decide (guint    cid,
+                                                       guint    connected_bearers);
+ const gchar              *mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision);
+
++/* When the radio stays off after a cycle's radio-on tries, the radio-on is
++ * tried again later, each time under the operation lock: 30 s, 2 min and
++ * 10 min after the previous failure, at most
++ * MM_FM350GL_RADIO_ON_LATER_TRIES times between successful activations. */
++#define MM_FM350GL_RADIO_ON_LATER_TRIES 3
++
++/* Seconds until later try number done + 1, or 0 when none is left. */
++guint                     mm_fm350gl_radio_on_later_delay (guint done);
++
++/* The generic +CFUN? reading: 1 is on, 4 is low, 0 is off, anything else
++ * unknown. */
++MMModemPowerState         mm_fm350gl_power_state_from_cfun (guint cfun);
++
+ #endif /* MM_MODEM_HELPERS_FM350GL_H */
+diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+index 5c87663..cd393ba 100644
+--- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+@@ -484,6 +484,28 @@ test_reattach_decision_strings (void)
+         g_assert_nonnull (mm_fm350gl_reattach_decision_get_string (d));
+ }
+
++static void
++test_radio_on_later_schedule (void)
++{
++    /* Three later tries at growing intervals, then none. */
++    g_assert_cmpint (MM_FM350GL_RADIO_ON_LATER_TRIES, ==, 3);
++    g_assert_cmpuint (mm_fm350gl_radio_on_later_delay (0), ==, 30);
++    g_assert_cmpuint (mm_fm350gl_radio_on_later_delay (1), ==, 120);
++    g_assert_cmpuint (mm_fm350gl_radio_on_later_delay (2), ==, 600);
++    g_assert_cmpuint (mm_fm350gl_radio_on_later_delay (MM_FM350GL_RADIO_ON_LATER_TRIES), ==, 0);
++    g_assert_cmpuint (mm_fm350gl_radio_on_later_delay (G_MAXUINT), ==, 0);
++}
++
++static void
++test_power_state_from_cfun (void)
++{
++    g_assert_cmpint (mm_fm350gl_power_state_from_cfun (1), ==, MM_MODEM_POWER_STATE_ON);
++    g_assert_cmpint (mm_fm350gl_power_state_from_cfun (4), ==, MM_MODEM_POWER_STATE_LOW);
++    g_assert_cmpint (mm_fm350gl_power_state_from_cfun (0), ==, MM_MODEM_POWER_STATE_OFF);
++    g_assert_cmpint (mm_fm350gl_power_state_from_cfun (7), ==, MM_MODEM_POWER_STATE_UNKNOWN);
++    g_assert_cmpint (mm_fm350gl_power_state_from_cfun (15), ==, MM_MODEM_POWER_STATE_UNKNOWN);
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -516,6 +538,8 @@ main (int argc, char **argv)
+     g_test_add_func ("/MM/fm350gl/reattach/one-at-a-time", test_reattach_one_at_a_time);
+     g_test_add_func ("/MM/fm350gl/reattach/cooldown-and-cap", test_reattach_cooldown_and_cap);
+     g_test_add_func ("/MM/fm350gl/reattach/decision-strings", test_reattach_decision_strings);
++    g_test_add_func ("/MM/fm350gl/reattach/radio-on-later-schedule", test_radio_on_later_schedule);
++    g_test_add_func ("/MM/fm350gl/reattach/power-state-from-cfun", test_power_state_from_cfun);
+
+     return g_test_run ();
+ }
