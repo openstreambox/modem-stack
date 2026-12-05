@@ -1594,7 +1594,9 @@ exception is the exact three-patch BELABOX-derived FM350-GL series approved by t
 owner on 2026-08-22; its MR is still drafted, not filed, and its hardware drill remains open.
 The openstreambox release line additionally carries patches `0004` (two-digit AcT values in
 `+CREG`/`+CGREG`/`+CEREG`) and `0005` (an FM350-GL radio cycle after `+CME ERROR: 5847` on the
-attach context, extended by `0006`, later radio-on tries when the radio stays off), each under
+attach context, extended by `0006`, later radio-on tries when the radio stays off, with the
+registration read as unknown from the confirmed low and a disable before registration
+restoring low), each under
 its own release-line waiver in `POLICY.md` §1; none is upstream yet.
 This narrow exception does not weaken the default that udev/plugin/device-support improvements
 go **upstream first**. The Phase A → Phase B scope boundary is **version-gated at

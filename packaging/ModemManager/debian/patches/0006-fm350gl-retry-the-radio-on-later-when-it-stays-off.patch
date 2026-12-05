@@ -28,7 +28,11 @@ Description: Try the radio-on again later when the radio stays off
  still read home from before the cycle and a registration after the
  radio-on would not show as a change. A disable before registration
  restores low with +CFUN=4 and publishes the readback (or unknown if it
- fails), then completes normally. The try drops no connected bearer
+ fails), then completes normally. ModemManager publishes a registration
+ only after it has reloaded the operator, so a disable in the moment
+ between the module's registration report and that reload restores low
+ too; the modem then ends disabled at low power, and the next enable
+ powers the radio up. The try drops no connected bearer
  because the radio was off. After the final failed try the modem still
  needs a disable and enable or a module restart.
  .
@@ -93,7 +97,7 @@ index 689ba42..9fd2e94 100644
 + *   between. The tries never drop anything: no bearer can be connected
 + *   while the radio is off. After the last one the
 + *   modem stays without radio until it is disabled and enabled again or the
-+ *   module restarts: the same end state as without this patch (no data).
++ *   module restarts: no data, as without this patch, but unregistered.
   * - It only runs on a modem that is registered: a disable resets the
   *   registration, so a cycle still queued then does nothing.
   * - Everything stops once the modem is being removed (its cancellable is

@@ -335,6 +335,16 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
   ModemManager's consolidated registration otherwise stays `home` from before the cycle. A
   registration after the radio-on then changes nothing, no notification clears the mark, and
   the disable reads the stale `home` and skips the restore. The bench found this (below).
+  Publishing unknown has the core's usual effects of losing registration: the modem moves
+  from registered to enabled, operator and location are cleared, packet service reads
+  detached, and a bearer still connecting is cancelled with an unregistered reason instead
+  of its own error. With the radio confirmed low that attempt could not succeed anyway.
+- ModemManager publishes a new `home` only after it has reloaded the operator code and
+  name. A disable in the moment between the module's registration report and that reload
+  still sees the try's mark and restores low on a module that did register. The modem then
+  ends disabled at low power, which is what the disable asked for, and the next enable
+  powers the radio up. The per-domain states are private to the core, so the plugin can't
+  see that registration any earlier.
 - A disable while that mark is set restores low with `+CFUN=4` and publishes the readback,
   or unknown if it fails. The disable always completes through the parent implementation.
   When the restore succeeds, NetworkManager's WWAN-off (disable, then low power) can read
@@ -397,13 +407,20 @@ as released and drops the waiting try at once.
 
 **Bench, 5 December 2026.** On an FM350-GL (firmware `81600.0000.00.29.22.19`) on a
 German carrier, a module-only USB unbind and bind brought an IMS attach and
-`+CME ERROR: 5847` on the first dial in every run. With the cycle's `+CFUN=1` withheld by a
-test-only hook, four of the five cases above passed. A disable right after a later try's
-radio-on passed 1 of 4: `+CFUN=4` had produced only `+CREG: 4`, the consolidated
-registration still read `home`, and the disable skipped the restore. The run that passed had
-a host connection attempt read the registration in that window. The simulated AT port now
-answers `+CFUN=4` the same way. Against it the earlier patch fails that case and the current
-one passes, as do the five cases and the three fault cases above.
+`+CME ERROR: 5847` on the first dial in every run. A test-only hook withheld the cycle's
+`+CFUN=1` N times. Five cases: no injection (N=0); later try 1 recovers (N=2); try 1 fails
+too and try 2 recovers (N=3); a host disable right after the cycle (N=2); and a disable,
+then low power, right after a later try's radio-on (N=2). With the earlier patch the first
+four passed and the last passed 1 of 4: `+CFUN=4` had produced only `+CREG: 4`, the
+consolidated registration still read `home`, and the disable skipped the restore. The run
+that passed had a host connection attempt read the registration in that window. The
+simulated AT port now answers `+CFUN=4` the same way. Against it the earlier patch fails
+that case and the current one passes, as do the cases in the table above and the three
+fault cases of the later write (a write that times out, a failed final `+CFUN?` read and a
+failed restore read). On the board the current patch passed the last case 5 of 5 (the
+registration read `unknown` at the radio-on, the disable restored `+CFUN=4`, low power
+succeeded) and each other case once; a later try that recovered cleared its mark on
+registration and needed no restore.
 
 ---
 

@@ -171,8 +171,14 @@ for domain in cs ps eps 5gs; do
 		grep -Eq "^\+    mm_iface_modem_3gpp_update_${domain}_registration_state +\(modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE\);\$" ||
 		fail "FM350 later try no longer publishes the $domain registration as unknown while the radio is low"
 done
-printf '%s\n' "$registration_unknown" | grep -Fxq '+    mm_iface_modem_3gpp_apply_deferred_registration_state (modem_3gpp);' ||
-	fail 'FM350 later try no longer applies the unknown registration before its radio-on'
+last_update=$(printf '%s\n' "$registration_unknown" | grep -n '_registration_state  *(modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE);$' | tail -1 | cut -d: -f1 || :)
+apply_lines=$(printf '%s\n' "$registration_unknown" | grep -nFx '+    mm_iface_modem_3gpp_apply_deferred_registration_state (modem_3gpp);' | cut -d: -f1 || :)
+[ "$(printf '%s\n' "$apply_lines" | grep -c .)" = 1 ] && [ "$apply_lines" -gt "${last_update:-0}" ] ||
+	fail 'FM350 later try no longer applies the unknown registration once, after all four domains'
+reset_line=$(printf '%s\n' "$later_cfun_ready" | grep -nFx '+    if (self->reattach_try_from_low)' | cut -d: -f1 || :)
+radio_on_line=$(printf '%s\n' "$later_cfun_ready" | grep -nFx '+    radio_on (self);' | cut -d: -f1 || :)
+[ -n "$reset_line" ] && [ -n "$radio_on_line" ] && [ "$reset_line" -lt "$radio_on_line" ] ||
+	fail 'FM350 later try no longer publishes the unknown registration before its radio-on'
 grep -B2 -F '+    self->reattach_in_later = FALSE;' "$RESTART_PATCH" | grep -Fq 'reattach_finish (MMBroadbandModemFm350gl *self)' ||
 	fail 'FM350 cycle end no longer clears the later-try state, so a normal cycle could mark the radio'
 grep -Fq '+    gssize operation_id = self->reattach_operation_id;' "$RESTART_PATCH" &&
