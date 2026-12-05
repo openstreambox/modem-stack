@@ -159,6 +159,20 @@ printf '%s\n' "$later_cfun_ready" | grep -A5 -F '+    if (state == 1) {' | tr -d
 	fail 'FM350 later radio-on try no longer stops when the radio already reads on'
 printf '%s\n' "$later_cfun_ready" | grep -Fq '+    self->reattach_try_from_low = (state == 4);' ||
 	fail 'FM350 later radio-on try no longer requires +CFUN: 4 before it can mark the radio'
+# The module reports only +CREG: 4 at +CFUN=4, so the cached PS and EPS registration still read
+# home. With the radio confirmed low the try publishes every domain as unknown before its +CFUN=1,
+# so a registration after the radio-on is a change that clears the mark and the disable reads it.
+printf '%s\n' "$later_cfun_ready" | grep -A1 -Fx '+    if (self->reattach_try_from_low)' | tail -1 |
+	grep -Fxq '+        registration_unknown_while_low (self);' ||
+	fail 'FM350 later try keeps the registration from before the cycle, so the disable can skip the restore'
+registration_unknown=$(awk '/^\+registration_unknown_while_low \(/,/^\+}/' "$RESTART_PATCH")
+for domain in cs ps eps 5gs; do
+	printf '%s\n' "$registration_unknown" |
+		grep -Eq "^\+    mm_iface_modem_3gpp_update_${domain}_registration_state +\(modem_3gpp, MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN, TRUE\);\$" ||
+		fail "FM350 later try no longer publishes the $domain registration as unknown while the radio is low"
+done
+printf '%s\n' "$registration_unknown" | grep -Fxq '+    mm_iface_modem_3gpp_apply_deferred_registration_state (modem_3gpp);' ||
+	fail 'FM350 later try no longer applies the unknown registration before its radio-on'
 grep -B2 -F '+    self->reattach_in_later = FALSE;' "$RESTART_PATCH" | grep -Fq 'reattach_finish (MMBroadbandModemFm350gl *self)' ||
 	fail 'FM350 cycle end no longer clears the later-try state, so a normal cycle could mark the radio'
 grep -Fq '+    gssize operation_id = self->reattach_operation_id;' "$RESTART_PATCH" &&

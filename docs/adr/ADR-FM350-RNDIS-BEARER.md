@@ -329,6 +329,12 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
   a restore mark. A confirmed registration during the try, including during the pre-read,
   rules out the mark even if registration is subsequently lost. Successful activation
   also rules it out. A registration, activation or new cycle clears an existing mark.
+- Before that `+CFUN=1`, a try that read `+CFUN: 4` publishes the CS, PS, EPS and 5GS
+  registration as unknown, the state the module reports with the radio low. The module
+  answers `+CFUN=4` with a `+CREG: 4` report only, with no `+CGREG` or `+CEREG`, so
+  ModemManager's consolidated registration otherwise stays `home` from before the cycle. A
+  registration after the radio-on then changes nothing, no notification clears the mark, and
+  the disable reads the stale `home` and skips the restore. The bench found this (below).
 - A disable while that mark is set restores low with `+CFUN=4` and publishes the readback,
   or unknown if it fails. The disable always completes through the parent implementation.
   When the restore succeeds, NetworkManager's WWAN-off (disable, then low power) can read
@@ -384,10 +390,20 @@ disable still called), the restore to low for a disable before the module regist
 a try (the mark set only from a confirmed low and before the unlock, cleared by
 registration, activation, a new cycle and the disable, the readback published, the disable
 always completed), the `+CFUN?` read before each try and its use, and the end of the tries
-on an activation. The plugin clears its own lock id before it hands the lock back, so an
+on an activation, and the registration published as unknown before a try's radio-on from a
+confirmed low. The plugin clears its own lock id before it hands the lock back, so an
 operation that runs inside that handoff (a disable queued behind the cycle) sees the lock
-as released and drops the waiting try at once. Not measured yet: the later tries on a real
-FM350-GL, which need a fault-injected `+CFUN=1` on the bench.
+as released and drops the waiting try at once.
+
+**Bench, 5 December 2026.** On an FM350-GL (firmware `81600.0000.00.29.22.19`) on a
+German carrier, a module-only USB unbind and bind brought an IMS attach and
+`+CME ERROR: 5847` on the first dial in every run. With the cycle's `+CFUN=1` withheld by a
+test-only hook, four of the five cases above passed. A disable right after a later try's
+radio-on passed 1 of 4: `+CFUN=4` had produced only `+CREG: 4`, the consolidated
+registration still read `home`, and the disable skipped the restore. The run that passed had
+a host connection attempt read the registration in that window. The simulated AT port now
+answers `+CFUN=4` the same way. Against it the earlier patch fails that case and the current
+one passes, as do the five cases and the three fault cases above.
 
 ---
 
