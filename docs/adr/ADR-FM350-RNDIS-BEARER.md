@@ -364,7 +364,10 @@ sends `+CFUN=4` and checks for `+CFUN: 4`. Power-up sends `+CFUN=1` and checks f
 error and the modem stays disabled so the next enable can retry. A failed read
 cannot fall back to the cached power state, and an unverified write clears it.
 The initial EPS bearer setter can update settings at verified LOW. A modem that
-is enabled or in OFF can't make a temporary transition to LOW. The existing
+is enabled or in OFF can't make a temporary transition to LOW. The plugin checks
+the modem state immediately before dispatch, since a bearer can connect during
+the wait between power updates. A direct D-Bus LOW request while enabled can
+still trigger the core's automatic disable even when LOW is refused. The existing
 attach-context recovery keeps its own radio cycle and operation lock.
 
 Two alternatives were tried in the harness below and rejected. A managed disable alone

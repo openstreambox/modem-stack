@@ -7,7 +7,7 @@ Description: Verify host-requested FM350 radio power transitions
 Forwarded: no
 
 diff --git a/src/mm-iface-modem.c b/src/mm-iface-modem.c
-index d9b2e00..e2357e9 100644
+index d9b2e00..a451504 100644
 --- a/src/mm-iface-modem.c
 +++ b/src/mm-iface-modem.c
 @@ -4383,6 +4383,12 @@ set_power_state_load_ready (MMIfaceModem *self,
@@ -31,23 +31,26 @@ index d9b2e00..e2357e9 100644
  
      self = g_task_get_source_object (task);
      ctx  = g_task_get_task_data     (task);
-@@ -4433,6 +4440,15 @@ set_power_state_step (GTask *task)
-             set_power_state_step (task);
+@@ -4469,6 +4476,18 @@ set_power_state_step (GTask *task)
              return;
          }
+ 
++        /* Bearer state can change during the wait even under the operation lock. */
 +        if (MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition &&
 +            !MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition (self,
 +                                                                     ctx->previous_real_power_state,
 +                                                                     ctx->requested_power_state,
 +                                                                     &error)) {
++            mm_gdbus_modem_set_power_state (ctx->skeleton, ctx->previous_real_power_state);
 +            g_task_return_error (task, error);
 +            g_object_unref (task);
 +            return;
 +        }
-         ctx->step++;
-         /* fall-through */
++
+         ctx->requested_power_setup (self, (GAsyncReadyCallback)requested_power_setup_ready, task);
+         return;
  
-@@ -4502,8 +4518,10 @@ set_power_state_step (GTask *task)
+@@ -4502,8 +4521,10 @@ set_power_state_step (GTask *task)
  
      case SET_POWER_STATE_STEP_LAST:
          if (ctx->saved_error) {
@@ -79,7 +82,7 @@ index 977dd16..b077443 100644
      void  (*load_signal_quality) (MMIfaceModem *self,
                                    GAsyncReadyCallback callback,
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index b6e7b1d..7e360d3 100644
+index b6e7b1d..26e4ad4 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -294,10 +294,8 @@ create_bearer (MMIfaceModem        *self,
@@ -95,7 +98,7 @@ index b6e7b1d..7e360d3 100644
   *   retries included, runs inside one locked operation of at most 27 s.
   * - If the radio still isn't on after RADIO_ON_TRIES tries, the published
   *   power state becomes what was observed (low on +CFUN: 4, off on 0,
-@@ -977,6 +975,140 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
+@@ -977,6 +975,145 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
                           NULL);
  }
  
@@ -185,6 +188,11 @@ index b6e7b1d..7e360d3 100644
 +    HostPowerContext *ctx = g_task_get_task_data (task);
 +    MMBaseModem      *self = g_task_get_source_object (task);
 +
++    if (g_task_return_error_if_cancelled (task)) {
++        g_object_unref (task);
++        return;
++    }
++
 +    ctx->attempts_left--;
 +    mm_base_modem_at_command (self, ctx->expected_cfun == 1 ? "+CFUN=1" : "+CFUN=4",
 +                              CFUN_TIMEOUT_SECS, FALSE,
@@ -236,7 +244,7 @@ index b6e7b1d..7e360d3 100644
  static void
  iface_modem_init (MMIfaceModemInterface *iface)
  {
-@@ -992,6 +1124,11 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -992,6 +1129,11 @@ iface_modem_init (MMIfaceModemInterface *iface)
      iface->set_current_modes_finish = set_current_modes_finish;
      iface->create_bearer = create_bearer;
      iface->create_bearer_finish = create_bearer_finish;
@@ -248,7 +256,7 @@ index b6e7b1d..7e360d3 100644
  }
  
  static gboolean
-@@ -1055,9 +1192,8 @@ disable_after_radio_low_ready (MMBaseModem    *self,
+@@ -1055,9 +1197,8 @@ disable_after_radio_low_ready (MMBaseModem    *self,
   * holds it now; a waiting timer is dropped, so it can't hold back a cycle
   * after the next enable. A disable while a try's radio-on is still marked
   * (the module hasn't registered since) first puts the radio back to low
