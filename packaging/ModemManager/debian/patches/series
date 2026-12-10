@@ -5,3 +5,4 @@
 0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch
 0006-fm350gl-retry-the-radio-on-later-when-it-stays-off.patch
 0007-fm350gl-verify-host-radio-power-transitions.patch
+0008-fm350gl-disconnect-missing-pdp-context.patch

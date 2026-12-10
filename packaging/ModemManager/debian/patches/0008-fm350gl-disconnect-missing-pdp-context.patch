@@ -1,0 +1,41 @@
+Description: Complete FM350 disconnect when the PDP context is already gone
+ After a network mode change, the modem can drop the active PDP context.
+ Treat CME 54015 or the exact PDP context not found CME text from
+ deactivation as a successful disconnect, so a reconnect can redial.
+ Preserve oversized numeric CME replies as strings so they cannot wrap to
+ a different code.
+Forwarded: no
+
+diff --git a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
+--- a/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-bearer-fm350gl.c
+@@ -188,6 +188,11 @@ cgact_deactivate_ready (MMBaseModem  *modem,
+-    if (!mm_base_modem_at_command_finish (modem, res, &error))
++    /* The modem can lose the PDP context before the host disconnects.
++     * The AT parser preserves this vendor CME error in the message. */
++    if (!mm_base_modem_at_command_finish (modem, res, &error) &&
++        !(g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
++          (g_str_equal (error->message, "Unknown mobile equipment error: 54015") ||
++           g_str_equal (error->message, "Unknown mobile equipment error string: PDP context not found"))))
+         g_task_return_error (task, g_steal_pointer (&error));
+     else
+         g_task_return_boolean (task, TRUE);
+     g_object_unref (task);
+ }
+
+diff --git a/src/mm-serial-parsers.c b/src/mm-serial-parsers.c
+--- a/src/mm-serial-parsers.c
++++ b/src/mm-serial-parsers.c
+@@ -252,6 +252,11 @@ mm_serial_parser_v1_parse (
+     if (found) {
++        guint64 code;
++
+         str = g_match_info_fetch (match_info, 1);
+         g_assert (str);
+-        local_error = mm_mobile_equipment_error_for_code (atoi (str), log_object);
++        if (g_ascii_string_to_unsigned (str, 10, 0, G_MAXUINT, &code, NULL))
++            local_error = mm_mobile_equipment_error_for_code ((guint) code, log_object);
++        else
++            local_error = mm_mobile_equipment_error_for_string (str, log_object);
+         goto done;
+     }
