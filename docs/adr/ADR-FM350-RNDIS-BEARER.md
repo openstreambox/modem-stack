@@ -234,11 +234,10 @@ re-attach with the context as the failed attempt left it defined removes the con
 
 Why the plugin does it, and how:
 
-- ModemManager's own operations can't cycle the radio on this plugin. The generic modem
-  has no radio-off step (`modem_power_down`), and the plugin adds none. So, reading the
-  1.24.2 source, `mmcli --disable`/`--enable` never sends `+CFUN=4` (`0006` adds one case,
-  below), and
-  `--3gpp-set-initial-eps-bearer-settings` stops at its power-down step. On the bench a
+- At `0005`, ModemManager's own operations couldn't cycle the radio on this plugin.
+  The plugin had no `modem_power_down` hook. `mmcli --disable`/`--enable` skipped
+  `+CFUN=4` (`0006` adds one case, below), and an initial EPS bearer update from ON
+  stopped at its power-down step. On the bench a
   disable/enable cleared the state once, right after the profile's APN had been changed, and
   didn't on two other starts; a power-state low/on was refused (low) and didn't help. A
   host-side tool would have to inhibit the modem to reach the AT port, which drops and
@@ -350,7 +349,7 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
   When the restore succeeds, NetworkManager's WWAN-off (disable, then low power) can read
   `+CFUN: 4` and succeed. After registration, a disable leaves the radio as it is.
 - Each try counts once it runs, so a disable that drops a waiting try doesn't use it up.
-- Known limit, unchanged: the plugin has no power-down, so SetPowerState(LOW) is refused
+- Known limit through `0006`: the plugin has no power-down, so SetPowerState(LOW) is refused
   while the radio is on, and WWAN-off leaves the radio of an FM350 on, as it does today on
   every FM350 whose radio is on. A direct low-power request (without a disable before it)
   right after a try is refused the same way. A power-down was tried in this change and
@@ -358,6 +357,15 @@ The plugin therefore tries the radio-on again later, while the modem stays enabl
   and ModemManager's unverified power-up, where one failed `+CFUN?` or `+CFUN=1` can leave a
   working modem enabled with the radio off. That needs its own change, with a verified
   power-up and a bench proof.
+
+Patch `0007` handles the host's disable-then-LOW sequence. On a disabled FM350 it
+sends `+CFUN=4` and checks for `+CFUN: 4`. Power-up sends `+CFUN=1` and checks for
+`+CFUN: 1`, with at most two attempts. If neither confirms ON, enable returns the
+error and the modem stays disabled so the next enable can retry. A failed read
+cannot fall back to the cached power state, and an unverified write clears it.
+The initial EPS bearer setter can update settings at verified LOW. A modem that
+is enabled or in OFF can't make a temporary transition to LOW. The existing
+attach-context recovery keeps its own radio cycle and operation lock.
 
 Two alternatives were tried in the harness below and rejected. A managed disable alone
 (`mm_base_modem_disable` on the held lock) lets the next enable power the radio up, but only
