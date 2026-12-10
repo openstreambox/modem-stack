@@ -1,0 +1,270 @@
+Description: Verify host-requested FM350 radio power transitions
+ NetworkManager disables the modem and then requests low power. Allow that
+ transition from ON on a disabled FM350, and verify both directions with
+ +CFUN?. Bound radio-on to two attempts and propagate failure to Enable.
+ Refuse temporary LOW transitions from OFF or while enabled, so an initial
+ EPS bearer update cannot leave an enabled modem with its radio off.
+Forwarded: no
+
+diff --git a/src/mm-iface-modem.c b/src/mm-iface-modem.c
+index d9b2e00..a451504 100644
+--- a/src/mm-iface-modem.c
++++ b/src/mm-iface-modem.c
+@@ -4383,6 +4383,12 @@ set_power_state_load_ready (MMIfaceModem *self,
+ 
+     ctx->previous_real_power_state = MM_IFACE_MODEM_GET_IFACE (self)->load_power_state_finish (self, res, &error);
+     if (error) {
++        if (MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition) {
++            mm_gdbus_modem_set_power_state (ctx->skeleton, MM_MODEM_POWER_STATE_UNKNOWN);
++            g_task_return_error (task, g_steal_pointer (&error));
++            g_object_unref (task);
++            return;
++        }
+         mm_obj_dbg (self, "couldn't reload current power state: %s", error->message);
+         /* Default to the cached one */
+         ctx->previous_real_power_state = ctx->previous_cached_power_state;
+@@ -4398,6 +4404,7 @@ set_power_state_step (GTask *task)
+     MMIfaceModem         *self;
+     SetPowerStateContext *ctx;
+     Private              *priv;
++    GError               *error = NULL;
+ 
+     self = g_task_get_source_object (task);
+     ctx  = g_task_get_task_data     (task);
+@@ -4469,6 +4476,18 @@ set_power_state_step (GTask *task)
+             return;
+         }
+ 
++        /* Bearer state can change during the wait even under the operation lock. */
++        if (MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition &&
++            !MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition (self,
++                                                                     ctx->previous_real_power_state,
++                                                                     ctx->requested_power_state,
++                                                                     &error)) {
++            mm_gdbus_modem_set_power_state (ctx->skeleton, ctx->previous_real_power_state);
++            g_task_return_error (task, error);
++            g_object_unref (task);
++            return;
++        }
++
+         ctx->requested_power_setup (self, (GAsyncReadyCallback)requested_power_setup_ready, task);
+         return;
+ 
+@@ -4502,8 +4521,10 @@ set_power_state_step (GTask *task)
+ 
+     case SET_POWER_STATE_STEP_LAST:
+         if (ctx->saved_error) {
+-            /* If the real and cached ones are different, set the real one */
+-            if (ctx->previous_cached_power_state != ctx->previous_real_power_state)
++            /* A write may have taken effect even if verification failed. */
++            if (MM_IFACE_MODEM_GET_IFACE (self)->check_power_transition)
++                mm_gdbus_modem_set_power_state (ctx->skeleton, MM_MODEM_POWER_STATE_UNKNOWN);
++            else if (ctx->previous_cached_power_state != ctx->previous_real_power_state)
+                 mm_gdbus_modem_set_power_state (ctx->skeleton, ctx->previous_real_power_state);
+             g_task_return_error (task, g_steal_pointer (&ctx->saved_error));
+         } else {
+diff --git a/src/mm-iface-modem.h b/src/mm-iface-modem.h
+index 977dd16..b077443 100644
+--- a/src/mm-iface-modem.h
++++ b/src/mm-iface-modem.h
+@@ -186,6 +186,13 @@ struct _MMIfaceModemInterface {
+                                                   GAsyncResult *res,
+                                                   GError **error);
+ 
++    /* Optional guard for verified power transitions. A failed read or update
++     * invalidates the cached state. Both load_power_state hooks are required. */
++    gboolean (*check_power_transition) (MMIfaceModem     *self,
++                                        MMModemPowerState current,
++                                        MMModemPowerState requested,
++                                        GError          **error);
++
+     /* Loading of the SignalQuality property */
+     void  (*load_signal_quality) (MMIfaceModem *self,
+                                   GAsyncReadyCallback callback,
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+index b6e7b1d..26e4ad4 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+@@ -294,10 +294,8 @@ create_bearer (MMIfaceModem        *self,
+  * - It never runs while a bearer of this modem is connected. While one is
+  *   connecting it waits (also when that is found only once the lock is
+  *   held); a successful activation before the radio goes off cancels it.
+- * - +CFUN=4 and +CFUN=1 are sent raw: the generic modem has no radio-off step
+- *   for this plugin, and its power-up is the same plain +CFUN=1 (no FCC
+- *   unlock path), but it would trust the cached "on" if its own state read
+- *   failed and skip the command. +CFUN? must then read 1. The whole cycle,
++ * - +CFUN=4 and +CFUN=1 are sent raw: the recovery needs to cycle RF while
++ *   the modem is enabled. +CFUN? must then read 1. The whole cycle,
+  *   retries included, runs inside one locked operation of at most 27 s.
+  * - If the radio still isn't on after RADIO_ON_TRIES tries, the published
+  *   power state becomes what was observed (low on +CFUN: 4, off on 0,
+@@ -977,6 +975,145 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
+                          NULL);
+ }
+ 
++static gboolean
++check_power_transition (MMIfaceModem     *self,
++                        MMModemPowerState current,
++                        MMModemPowerState requested,
++                        GError          **error)
++{
++    MMModemState state;
++
++    if (requested != MM_MODEM_POWER_STATE_LOW)
++        return TRUE;
++
++    /* The EPS settings setter cannot recover from a partially applied LOW
++     * transition, or restore OFF. It can still update settings at verified LOW. */
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    if (state == MM_MODEM_STATE_DISABLED && current == MM_MODEM_POWER_STATE_ON)
++        return TRUE;
++
++    g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
++                         "This modem can enter low power only from ON after disabling");
++    return FALSE;
++}
++
++#define HOST_POWER_UP_ATTEMPTS 2
++
++typedef struct {
++    guint expected_cfun;
++    guint attempts_left;
++} HostPowerContext;
++
++static void host_power_attempt (GTask *task);
++
++static void
++host_power_verify_ready (MMBaseModem  *self,
++                         GAsyncResult *res,
++                         GTask        *task)
++{
++    HostPowerContext *ctx = g_task_get_task_data (task);
++    g_autoptr(GError) error = NULL;
++    const gchar      *response;
++    guint             actual_cfun;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (response && mm_3gpp_parse_cfun_query_response (response, &actual_cfun, &error)) {
++        if (actual_cfun == ctx->expected_cfun) {
++            g_task_return_boolean (task, TRUE);
++            g_object_unref (task);
++            return;
++        }
++        error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                             "Expected +CFUN: %u, got %u", ctx->expected_cfun, actual_cfun);
++    }
++
++    if (ctx->attempts_left && !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
++        mm_obj_dbg (self, "retrying radio power-up after failed verification: %s", error->message);
++        host_power_attempt (task);
++        return;
++    }
++
++    g_task_return_error (task, g_steal_pointer (&error));
++    g_object_unref (task);
++}
++
++static void
++host_power_write_ready (MMBaseModem  *self,
++                        GAsyncResult *res,
++                        GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_dbg (self, "radio power command failed; checking its effect: %s", error->message);
++    if (g_task_return_error_if_cancelled (task)) {
++        g_object_unref (task);
++        return;
++    }
++
++    mm_base_modem_at_command (self, "+CFUN?", CFUN_TIMEOUT_SECS, FALSE,
++                              (GAsyncReadyCallback) host_power_verify_ready, task);
++}
++
++static void
++host_power_attempt (GTask *task)
++{
++    HostPowerContext *ctx = g_task_get_task_data (task);
++    MMBaseModem      *self = g_task_get_source_object (task);
++
++    if (g_task_return_error_if_cancelled (task)) {
++        g_object_unref (task);
++        return;
++    }
++
++    ctx->attempts_left--;
++    mm_base_modem_at_command (self, ctx->expected_cfun == 1 ? "+CFUN=1" : "+CFUN=4",
++                              CFUN_TIMEOUT_SECS, FALSE,
++                              (GAsyncReadyCallback) host_power_write_ready, task);
++}
++
++static void
++host_power_set (MMIfaceModem        *self,
++                guint                expected_cfun,
++                guint                attempts,
++                GAsyncReadyCallback  callback,
++                gpointer             user_data)
++{
++    HostPowerContext *ctx;
++    GTask            *task;
++
++    ctx = g_new (HostPowerContext, 1);
++    ctx->expected_cfun = expected_cfun;
++    ctx->attempts_left = attempts;
++    task = g_task_new (self, mm_base_modem_peek_cancellable (MM_BASE_MODEM (self)), callback, user_data);
++    g_task_set_task_data (task, ctx, g_free);
++    host_power_attempt (task);
++}
++
++static void
++modem_power_down (MMIfaceModem        *self,
++                  GAsyncReadyCallback  callback,
++                  gpointer             user_data)
++{
++    host_power_set (self, 4, 1, callback, user_data);
++}
++
++static void
++modem_power_up (MMIfaceModem        *self,
++                GAsyncReadyCallback  callback,
++                gpointer             user_data)
++{
++    host_power_set (self, 1, HOST_POWER_UP_ATTEMPTS, callback, user_data);
++}
++
++static gboolean
++host_power_finish (MMIfaceModem *self,
++                   GAsyncResult *res,
++                   GError      **error)
++{
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+@@ -992,6 +1129,11 @@ iface_modem_init (MMIfaceModemInterface *iface)
+     iface->set_current_modes_finish = set_current_modes_finish;
+     iface->create_bearer = create_bearer;
+     iface->create_bearer_finish = create_bearer_finish;
++    iface->check_power_transition = check_power_transition;
++    iface->modem_power_down = modem_power_down;
++    iface->modem_power_down_finish = host_power_finish;
++    iface->modem_power_up = modem_power_up;
++    iface->modem_power_up_finish = host_power_finish;
+ }
+ 
+ static gboolean
+@@ -1055,9 +1197,8 @@ disable_after_radio_low_ready (MMBaseModem    *self,
+  * holds it now; a waiting timer is dropped, so it can't hold back a cycle
+  * after the next enable. A disable while a try's radio-on is still marked
+  * (the module hasn't registered since) first puts the radio back to low
+- * power: without the try it would have stayed off, and the low-power
+- * request a host sends after disabling (the plugin has no power-down) then
+- * reads it as low. */
++ * power: without the try it would have stayed off. A later host low-power
++ * request then reads it as low without another write. */
+ static void
+ modem_disable (MMBaseModem         *self,
+                GCancellable        *cancellable,
