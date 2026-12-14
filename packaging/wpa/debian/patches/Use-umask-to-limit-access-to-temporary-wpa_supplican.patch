@@ -1,0 +1,40 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sat, 1 Aug 2026 11:10:02 +0300
+Subject: Use umask to limit access to temporary wpa_supplicant configuration
+ file
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=1037cc3678ef316ec65059897a941ac3bcfb44bb
+Bug-Debian: https://bugs.debian.org/1148985
+
+There is a race condition in fopen() followed by chmod(), so set umask
+to limit the initial access to the new temporary file.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ wpa_supplicant/config_file.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index 511f4f88b125..0a69aca3605b 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -1858,6 +1858,7 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 	int tmp_len;
+ 	char *tmp_name;
+ 	struct stat file_stat;
++	mode_t prev;
+ 
+ 	if (!name) {
+ 		wpa_printf(MSG_ERROR, "No configuration file for writing");
+@@ -1873,7 +1874,9 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 
+ 	wpa_printf(MSG_DEBUG, "Writing configuration file '%s'", name);
+ 
++	prev = umask(S_IRWXG | S_IRWXO);
+ 	f = fopen(name, "w");
++	umask(prev);
+ 	if (f == NULL) {
+ 		wpa_printf(MSG_DEBUG, "Failed to open '%s' for writing", name);
+ 		os_free(tmp_name);
+-- 
+2.55.0
+

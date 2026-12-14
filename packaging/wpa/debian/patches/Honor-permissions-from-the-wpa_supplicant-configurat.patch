@@ -1,0 +1,55 @@
+From: ShengYi Hung <aokblast@FreeBSD.org>
+Date: Sun, 19 Apr 2026 17:02:02 +0800
+Subject: Honor permissions from the wpa_supplicant configuration target file
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=e3d1ebda8117c455547b8a9fb06460fb6a405373
+Bug-Debian: https://bugs.debian.org/1148985
+
+fwrite() creates file with default permission (rw-r--r--) while the file
+does not exist. However, the wpa config file may be installed as
+(rw-------), which doesn't want other user to see the password.
+
+As a result, we honor these permissions from the original file by using
+stat and chmod syscalls.
+
+Signed-off-by: ShengYi Hung <aokblast@FreeBSD.org>
+---
+ wpa_supplicant/config_file.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index aff50344af63..511f4f88b125 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -11,9 +11,7 @@
+  */
+ 
+ #include "includes.h"
+-#ifdef ANDROID
+ #include <sys/stat.h>
+-#endif /* ANDROID */
+ 
+ #include "common.h"
+ #include "config.h"
+@@ -1859,6 +1857,7 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 	const char *orig_name = name;
+ 	int tmp_len;
+ 	char *tmp_name;
++	struct stat file_stat;
+ 
+ 	if (!name) {
+ 		wpa_printf(MSG_ERROR, "No configuration file for writing");
+@@ -1881,6 +1880,11 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 		return -1;
+ 	}
+ 
++	if (stat(orig_name, &file_stat) == 0)
++		chmod(name,
++		      (file_stat.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)) |
++		      S_IRUSR | S_IWUSR);
++
+ 	wpa_config_write_global(f, config);
+ 
+ 	for (cred = config->cred; cred; cred = cred->next) {
+-- 
+2.55.0
+

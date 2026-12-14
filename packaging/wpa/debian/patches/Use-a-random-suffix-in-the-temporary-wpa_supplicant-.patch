@@ -1,0 +1,68 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sat, 1 Aug 2026 11:20:31 +0300
+Subject: Use a random suffix in the temporary wpa_supplicant configuration
+ file
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=4540af010df3f4d02240757fb0cbff29339a12c3
+Bug-Debian: https://bugs.debian.org/1148985
+
+Avoid use of a predictable file name for the the temporary file.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ wpa_supplicant/config_file.c | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index ea4a9453c1db..4f22e4b10138 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -1855,26 +1855,32 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ #endif /* CONFIG_NO_CONFIG_BLOBS */
+ 	int ret = 0;
+ 	const char *orig_name = name;
+-	int tmp_len;
++	size_t tmp_len, prefix_len, suffix_len;
+ 	char *tmp_name;
+ 	struct stat file_stat;
+ 	mode_t prev;
++	u8 suffix[8];
+ 
+ 	if (!name) {
+ 		wpa_printf(MSG_ERROR, "No configuration file for writing");
+ 		return -1;
+ 	}
+ 
+-	tmp_len = os_strlen(name) + 5; /* allow space for .tmp suffix */
++	if (os_get_random(suffix, sizeof(suffix)) < 0)
++		return -1;
++
++	prefix_len = os_strlen(name) + 5;
++	suffix_len = 2 * sizeof(suffix);
++	tmp_len = prefix_len + suffix_len + 1;
+ 	tmp_name = os_malloc(tmp_len);
+ 	if (!tmp_name)
+ 		return -1;
+ 
+-	os_snprintf(tmp_name, tmp_len, "%s.tmp", name);
++	os_snprintf(tmp_name, tmp_len, "%s.tmp-", name);
++	wpa_snprintf_hex(tmp_name + prefix_len, suffix_len + 1,
++			 suffix, sizeof(suffix));
+ 	name = tmp_name;
+ 
+-	wpa_printf(MSG_DEBUG, "Writing configuration file '%s'", name);
+-
+ 	prev = umask(S_IRWXG | S_IRWXO);
+ 	f = fopen(name, "w");
+ 	umask(prev);
+@@ -1884,6 +1890,8 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 		return -1;
+ 	}
+ 
++	wpa_printf(MSG_DEBUG, "Writing configuration file '%s'", name);
++
+ 	if (stat(orig_name, &file_stat) == 0)
+ 		chmod(name,
+ 		      (file_stat.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)) |
+-- 
+2.55.0
+

@@ -15,7 +15,10 @@
 #
 # Fixtures are OFFLINE: they use `local:` URLs (files packaged next to each fixture manifest)
 # and are run with --no-lineage, so this test needs no network and isolates the one tamper it
-# targets. The real acceptance run (verify-upstream-pins.sh with no flags) does the full
+# targets. Two more fixtures pin the one tolerated tree difference: vcs-metadata-salsa-tree
+# (salsa has debian/.gitignore, which dpkg-source leaves out of a .debian.tar.xz by default)
+# must PASS with a note, and extra-salsa-entry (salsa has a non-VCS file the tarball lacks)
+# must still FAIL on missing-entry. The real acceptance run (verify-upstream-pins.sh with no flags) does the full
 # network verification and is exercised by ci/contract.sh, not here.
 set -uo pipefail
 
@@ -55,13 +58,36 @@ assert_reject() {
 	echo "ok:     REJECT '$dir' (exit $ec) -> $(printf '%s\n' "$out" | grep -o "FAIL \[$src\] $field:.*" | sed "s/^FAIL \[$src\] //")"
 }
 
+# assert_accept <fixture-dir> <expected-note-substring> <source-name>
+#   Requires exit 0 and <expected-note-substring> in the output.
+assert_accept() {
+	local dir="$1" needle="$2" src="$3"
+	local manifest="$FIX/$dir/pins.yaml" out ec
+	out="$(bash "$VERIFY" --no-lineage --source "$src" --keys-base "$PKG_ROOT" "$manifest" 2>&1)"
+	ec=$?
+	if [ "$ec" -ne 0 ]; then
+		echo "FAIL:   '$dir' unexpectedly REJECTED (exit $ec); got:"
+		printf '        %s\n' "$out" | tail -1
+		rc=1
+		return
+	fi
+	if ! printf '%s\n' "$out" | grep -qi -- "$needle"; then
+		echo "FAIL:   '$dir' passed but output lacked '$needle'"
+		rc=1
+		return
+	fi
+	echo "ok:     ACCEPT '$dir' -> $(printf '%s\n' "$out" | grep -i -- "$needle" | head -1 | sed 's/^ *//')"
+}
+
 assert_reject wrong-signer       signer_fingerprint "signer mismatch"
 assert_reject altered-dsc        dsc_signature      "signature invalid"
 assert_reject altered-orig       orig_tar_sha256    "checksum mismatch"
 assert_reject altered-salsa-tree debian_tree        "executable-bit"     libqrtr-glib
+assert_reject extra-salsa-entry  debian_tree        "missing-entry"      libqrtr-glib
+assert_accept vcs-metadata-salsa-tree "'.gitignore' is VCS metadata"     libqrtr-glib
 
 if [ "$rc" -eq 0 ]; then
-	echo "PASS: verify-upstream-pins fails closed on wrong-signer / altered-.dsc / altered-.orig.tar / altered-salsa-tree"
+	echo "PASS: verify-upstream-pins fails closed on wrong-signer / altered-.dsc / altered-.orig.tar / altered-salsa-tree / extra-salsa-entry, accepts VCS-metadata-only salsa files"
 else
 	echo "FAIL: fail-closed contract violated"
 fi

@@ -15,7 +15,7 @@ three-patch BELABOX-derived FM350-GL series documented in
 [`ADR-FM350-RNDIS-BEARER.md`](../docs/adr/ADR-FM350-RNDIS-BEARER.md) and
 [`POLICY.md`](../POLICY.md), plus the fork's generic registration-parser fix `0004` and its
 FM350-GL radio cycle `0005`. network-manager and wpa (openstreambox release line) are rebuilt
-from trixie's own packaging (`debian/1.52.1-1`, `debian/2%2.10-24`), so they need none of the
+from trixie's own packaging (`debian/1.52.1-1`, trixie-security `debian/2%2.10-24+deb13u1`), so they need none of the
 adaptations below; they differ from their salsa tags only by the fork patch series recorded in
 `POLICY.md`.
 

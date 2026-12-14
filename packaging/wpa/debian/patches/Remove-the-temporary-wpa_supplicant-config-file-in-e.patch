@@ -1,0 +1,31 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sat, 1 Aug 2026 11:18:41 +0300
+Subject: Remove the temporary wpa_supplicant config file in error case
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=b35d7d48bb646eda965fc4aa7cee750eacd87687
+Bug-Debian: https://bugs.debian.org/1148985
+
+There is no need to leave the temporary wpa_supplicant configuration
+file in place if it cannot be fully written or if renaming it to the
+original location fails.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ wpa_supplicant/config_file.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index 613e5cc097a8..ea4a9453c1db 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -1939,6 +1939,8 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ #endif /* ANDROID */
+ 	if (!ret)
+ 		ret = rename(tmp_name, orig_name);
++	if (ret)
++		unlink(tmp_name);
+ 
+ 	os_free(tmp_name);
+ 
+-- 
+2.55.0
+

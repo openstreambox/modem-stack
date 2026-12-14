@@ -110,7 +110,7 @@ trixie. They differ from the ModemManager stack in four ways, all driven by
 [`ci/stack-sources.sh`](ci/stack-sources.sh):
 
 - **Pinned to trixie's own revision**, not salsa's newest tag: network-manager `1.52.1-1`
-  (salsa `debian/1.52.1-1`) and wpa `2:2.10-24` (salsa `debian/2%2.10-24`; the tag spells the
+  (salsa `debian/1.52.1-1`) and wpa `2:2.10-24+deb13u1` from trixie-security (salsa `debian/2%2.10-24+deb13u1`; the tag spells the
   epoch as `%`, and `read-pin.sh` maps it back). The checked-in `debian/` trees carry the
   patch series and anchor wpa's build-output ignore rules so Git tracks the source configs.
 - **Above stock.** Versions are `<trixie version>+ceralive.N` (dev builds `+ceralive.0~dev`), so
@@ -220,7 +220,7 @@ tag and its matching Debian (salsa) packaging tag, and records a four-link chain
 caller's `~/.gnupg`) and fails closed with a NAMED field on any drift. The current pins are
 ModemManager 1.24.2, libmbim 1.34.0, libqmi 1.38.0, libqrtr-glib 1.4.0, network-manager 1.52.1
 and wpa 2.10 (upstream tag `hostap_2_10`) (salsa `debian/1.24.2-2`, `debian/1.34.0-1`,
-`debian/1.38.0-1`, `debian/1.4.0-1`, `debian/1.52.1-1`, `debian/2%2.10-24`).
+`debian/1.38.0-1`, `debian/1.4.0-1`, `debian/1.52.1-1`, `debian/2%2.10-24+deb13u1`).
 
 ## First-party companion: `ceralive-modem-support`
 

@@ -1,3 +1,31 @@
+wpa (2:2.10-24+deb13u1) trixie-security; urgency=high
+
+  * Non-maintainer upload by the Security Team.
+  * Require network_ctx and AKMP match for accepting PMKSA entry
+    (CVE-2026-78807) (Closes: #1147510)
+  * Honor permissions from the wpa_supplicant configuration target file
+    (Closes: #1148985)
+  * Use umask to limit access to temporary wpa_supplicant configuration file
+    (Closes: #1148985)
+  * Remove alternative wpa_config_write() path on failed memory allocation
+    (Closes: #1148985)
+  * Remove the temporary wpa_supplicant config file in error case
+    (Closes: #1148985)
+  * Use a random suffix in the temporary wpa_supplicant configuration file
+    (Closes: #1148985)
+  * Ensure the temporary config file gets created and is not a symlink
+    (Closes: #1148985)
+  * Verify that fclose() succeeds on temporary configuration file
+    (Closes: #1148985)
+  * wpa_supplicant option to restrict configuration file location
+    (Closes: #1148985)
+  * Restrict D-Bus activated wpa_supplicant to /etc/wpa_supplicant/
+    (Closes: #1148985)
+  * EAP-FAST: Restrict permission to the PAC file
+  * EAP-FAST: Use conf_file_prefix as a constraint for PAC file
+
+ -- Salvatore Bonaccorso <carnil@debian.org>  Wed, 02 Dec 2026 23:09:48 +0100
+
 wpa (2:2.10-24) unstable; urgency=medium
 
   [ Hlib Korzhynskyy ]

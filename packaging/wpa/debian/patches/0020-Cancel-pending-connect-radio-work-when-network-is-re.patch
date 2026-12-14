@@ -12,7 +12,7 @@ Last-Update: 2026-12-02
  1 file changed, 28 insertions(+)
 
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index 917aca4..e0682a1 100644
+index b3025ef..32c025d 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
 @@ -129,6 +129,8 @@ static void wpas_update_fils_connect_params(struct wpa_supplicant *wpa_s);
@@ -24,7 +24,7 @@ index 917aca4..e0682a1 100644
  
  
  #ifdef CONFIG_WEP
-@@ -4249,6 +4251,7 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
+@@ -4295,6 +4297,7 @@ int wpa_supplicant_remove_network(struct wpa_supplicant *wpa_s, int id)
  	if (!ssid)
  		return -1;
  	wpas_notify_network_removed(wpa_s, ssid);
@@ -32,7 +32,7 @@ index 917aca4..e0682a1 100644
  
  	if (wpa_s->last_ssid == ssid)
  		wpa_s->last_ssid = NULL;
-@@ -6295,6 +6298,31 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+@@ -6341,6 +6344,31 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  }
  
  

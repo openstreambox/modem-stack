@@ -1,0 +1,64 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sat, 1 Aug 2026 11:15:37 +0300
+Subject: Remove alternative wpa_config_write() path on failed memory
+ allocation
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=c53b2ce62ee11f0d5d95177feeb031196a5ccd25
+Bug-Debian: https://bugs.debian.org/1148985
+
+The memory allocation here for the temporary file name is not really
+going to fail in practice and there is no need to maintain two different
+approaches for saving the configuration. Remove the unneeded fallback
+option to simplify this.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ wpa_supplicant/config_file.c | 23 ++++++++++-------------
+ 1 file changed, 10 insertions(+), 13 deletions(-)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index 0a69aca3605b..613e5cc097a8 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -1867,10 +1867,11 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 
+ 	tmp_len = os_strlen(name) + 5; /* allow space for .tmp suffix */
+ 	tmp_name = os_malloc(tmp_len);
+-	if (tmp_name) {
+-		os_snprintf(tmp_name, tmp_len, "%s.tmp", name);
+-		name = tmp_name;
+-	}
++	if (!tmp_name)
++		return -1;
++
++	os_snprintf(tmp_name, tmp_len, "%s.tmp", name);
++	name = tmp_name;
+ 
+ 	wpa_printf(MSG_DEBUG, "Writing configuration file '%s'", name);
+ 
+@@ -1932,18 +1933,14 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 
+ 	fclose(f);
+ 
+-	if (tmp_name) {
+-		int chmod_ret = 0;
+-
+ #ifdef ANDROID
+-		chmod_ret = chmod(tmp_name,
+-				  S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
++	if (!ret)
++		ret = chmod(tmp_name, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
+ #endif /* ANDROID */
+-		if (chmod_ret != 0 || rename(tmp_name, orig_name) != 0)
+-			ret = -1;
++	if (!ret)
++		ret = rename(tmp_name, orig_name);
+ 
+-		os_free(tmp_name);
+-	}
++	os_free(tmp_name);
+ 
+ 	wpa_printf(MSG_DEBUG, "Configuration file '%s' written %ssuccessfully",
+ 		   orig_name, ret ? "un" : "");
+-- 
+2.55.0
+

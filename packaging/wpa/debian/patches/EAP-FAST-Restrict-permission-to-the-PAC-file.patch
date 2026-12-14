@@ -1,0 +1,73 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 11:10:54 +0200
+Subject: EAP-FAST: Restrict permission to the PAC file
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=247df846e427b19e1c46392c7b9562bbc6163e27
+
+While the expectation is for the PAC file to be in a directory that
+untrusted users would not have access to, it is better to explicitly
+make the file readable only by the user that the wpa_supplicant process
+runs under. In addition, do not follow symlinks for this file to reduce
+risk of a trusted user being able to direct output to an unexpected
+location that the wpa_supplicant process might be able to write to.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+(cherry picked from commit b83fae194ca6f7cc7fa08cd3aa8fdd6096a69a9a)
+---
+ src/eap_peer/eap_fast_pac.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/eap_peer/eap_fast_pac.c b/src/eap_peer/eap_fast_pac.c
+index 3ea45777ca46..e22c9f145939 100644
+--- a/src/eap_peer/eap_fast_pac.c
++++ b/src/eap_peer/eap_fast_pac.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "includes.h"
++#include <fcntl.h>
+ 
+ #include "common.h"
+ #include "eap_config.h"
+@@ -536,6 +537,11 @@ static void eap_fast_write(char **buf, char **pos, size_t *buf_len,
+ }
+ 
+ 
++#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
++	defined(__APPLE__) || defined(__OpenBSD__)
++#define WPAS_CONFIG_USE_OPEN
++#endif
++
+ static int eap_fast_write_pac(struct eap_sm *sm, const char *pac_file,
+ 			      char *buf, size_t len)
+ {
+@@ -555,7 +561,27 @@ static int eap_fast_write_pac(struct eap_sm *sm, const char *pac_file,
+ 		eap_set_config_blob(sm, blob);
+ 	} else {
+ 		FILE *f;
++#ifdef WPAS_CONFIG_USE_OPEN
++		int fd;
++#else /* WPAS_CONFIG_USE_OPEN */
++		mode_t prev;
++#endif /* WPAS_CONFIG_USE_OPEN */
++
++#ifdef WPAS_CONFIG_USE_OPEN
++		fd = open(pac_file, O_WRONLY | O_CREAT | O_NOFOLLOW,
++			  S_IRUSR | S_IWUSR);
++		if (fd < 0) {
++			wpa_printf(MSG_INFO,
++				   "EAP-FAST: Failed to open PAC file '%s': %s",
++				   pac_file, strerror(errno));
++			return -1;
++		}
++		f = fdopen(fd, "w");
++#else /* WPAS_CONFIG_USE_OPEN */
++		prev = umask(S_IRWXG | S_IRWXO);
+ 		f = fopen(pac_file, "wb");
++		umask(prev);
++#endif /* WPAS_CONFIG_USE_OPEN */
+ 		if (f == NULL) {
+ 			wpa_printf(MSG_INFO, "EAP-FAST: Failed to open PAC "
+ 				   "file '%s' for writing", pac_file);
+-- 
+2.55.0
+

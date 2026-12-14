@@ -1,0 +1,35 @@
+From: Andrej Shadura <andrewsh@debian.org>
+Date: Sat, 31 Oct 2026 21:15:20 +0100
+Subject: Restrict D-Bus activated wpa_supplicant to /etc/wpa_supplicant/
+
+Start the D-Bus activated wpa_supplicant with -x/etc/wpa_supplicant/,
+so that CreateInterface only accepts configuration files from that
+directory. Members of the netdev group cannot write to that directory.
+
+Bug-Debian: https://bugs.debian.org/1148985
+Forwarded: not-needed
+---
+ wpa_supplicant/dbus/fi.w1.wpa_supplicant1.service.in | 2 +-
+ wpa_supplicant/systemd/wpa_supplicant.service.in     | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+--- a/wpa_supplicant/dbus/fi.w1.wpa_supplicant1.service.in
++++ b/wpa_supplicant/dbus/fi.w1.wpa_supplicant1.service.in
+@@ -1,5 +1,5 @@
+ [D-BUS Service]
+ Name=fi.w1.wpa_supplicant1
+-Exec=@BINDIR@/wpa_supplicant -u -s -O /run/wpa_supplicant
++Exec=@BINDIR@/wpa_supplicant -u -s -O /run/wpa_supplicant -x/etc/wpa_supplicant/
+ User=root
+ SystemdService=wpa_supplicant.service
+--- a/wpa_supplicant/systemd/wpa_supplicant.service.in
++++ b/wpa_supplicant/systemd/wpa_supplicant.service.in
+@@ -8,7 +8,7 @@ IgnoreOnIsolate=true
+ [Service]
+ Type=dbus
+ BusName=fi.w1.wpa_supplicant1
+-ExecStart=@BINDIR@/wpa_supplicant -u -s -O "DIR=/run/wpa_supplicant GROUP=netdev"
++ExecStart=@BINDIR@/wpa_supplicant -u -s -O "DIR=/run/wpa_supplicant GROUP=netdev" -x/etc/wpa_supplicant/
+ ExecReload=/bin/kill -HUP $MAINPID
+ Group=netdev
+ RuntimeDirectory=wpa_supplicant

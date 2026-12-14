@@ -1,0 +1,117 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sun, 23 Aug 2026 12:41:02 +0300
+Subject: wpa_supplicant option to restrict configuration file location
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=e7a37b0876dc611195acfaec04fb53880a506666
+Bug-Debian: https://bugs.debian.org/1148985
+
+The new -x<required prefix> command line argument can now be used to
+restrict which configuration file paths are accepted for wpa_supplicant
+interfaces. The main use for this is in cases where the control
+interface (text based or D-Bus) is enabled to users that have lesser
+privileges than the wpa_supplicant process itself since the control
+interfaces can be used to add new interfaces with otherwise arbitrary
+configuration file paths. The required prefix should point to a location
+that is not writable by processed that have access to the control
+interface in such a case.
+
+As an example, "-x/etc/wpa_supplicant/" could be used to require that
+the configuration files are writing the /etc/wpa_supplicant directory.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+
+[Salvatore Bonaccorso: Andrej Shadura backported e7a37b0876dc ("wpa_supplicant
+option to restrict configuration file location") for older versions for context
+changes in 2.11. Additional refresh for context in 2.10].
+---
+ wpa_supplicant/main.c             | 10 +++++++++-
+ wpa_supplicant/wpa_supplicant.c   | 17 +++++++++++++++++
+ wpa_supplicant/wpa_supplicant_i.h |  5 +++++
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+--- a/wpa_supplicant/main.c
++++ b/wpa_supplicant/main.c
+@@ -41,6 +41,9 @@ static void usage(void)
+ 	       " [-f<debug file>]"
+ #endif /* CONFIG_DEBUG_FILE */
+ 	       " \\\n"
++#ifdef CONFIG_BACKEND_FILE
++	       "        [-x<required configuration file prefix>] \\\n"
++#endif /* CONFIG_BACKEND_FILE */
+ 	       "        [-o<override driver>] [-O<override ctrl>] \\\n"
+ 	       "        [-N -i<ifname> -c<conf> [-C<ctrl>] "
+ 	       "[-D<driver>] \\\n"
+@@ -201,7 +204,7 @@ int main(int argc, char *argv[])
+ 
+ 	for (;;) {
+ 		c = getopt(argc, argv,
+-			   "b:Bc:C:D:de:f:g:G:hi:I:KLMm:No:O:p:P:qsTtuvW");
++			   "b:Bc:C:D:de:f:g:G:hi:I:KLMm:No:O:p:P:qsTtuvWx:");
+ 		if (c < 0)
+ 			break;
+ 		switch (c) {
+@@ -331,6 +334,11 @@ int main(int argc, char *argv[])
+ 			iface = &ifaces[iface_count - 1];
+ 			os_memset(iface, 0, sizeof(*iface));
+ 			break;
++#ifdef CONFIG_BACKEND_FILE
++		case 'x':
++			params.conf_file_prefix = optarg;
++			break;
++#endif /* CONFIG_BACKEND_FILE */
+ 		default:
+ 			usage();
+ 			exitcode = 0;
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -6556,6 +6556,8 @@ static int wpa_supplicant_init_iface(str
+ 
+ 	if (iface->confname) {
+ #ifdef CONFIG_BACKEND_FILE
++		const char *prefix = wpa_s->global->params.conf_file_prefix;
++
+ 		wpa_s->confname = os_rel2abs_path(iface->confname);
+ 		if (wpa_s->confname == NULL) {
+ 			wpa_printf(MSG_ERROR, "Failed to get absolute path "
+@@ -6565,6 +6567,20 @@ static int wpa_supplicant_init_iface(str
+ 		}
+ 		wpa_printf(MSG_DEBUG, "Configuration file '%s' -> '%s'",
+ 			   iface->confname, wpa_s->confname);
++		if (prefix &&
++		    os_strncmp(wpa_s->confname, prefix,
++			       os_strlen(prefix)) != 0)	{
++			wpa_printf(MSG_ERROR,
++				   "Specified configuration file (%s) does not start with the required prefix (%s)",
++				   wpa_s->confname, prefix);
++			return -1;
++		}
++		if (prefix && os_strstr(wpa_s->confname, "/../")) {
++			wpa_printf(MSG_ERROR,
++				   "Specified configuration file (%s) has /../ in it",
++				   wpa_s->confname);
++			return -1;
++		}
+ #else /* CONFIG_BACKEND_FILE */
+ 		wpa_s->confname = os_strdup(iface->confname);
+ #endif /* CONFIG_BACKEND_FILE */
+@@ -7354,6 +7370,7 @@ struct wpa_global * wpa_supplicant_init(
+ 	global->params.daemonize = params->daemonize;
+ 	global->params.wait_for_monitor = params->wait_for_monitor;
+ 	global->params.dbus_ctrl_interface = params->dbus_ctrl_interface;
++	global->params.conf_file_prefix = params->conf_file_prefix;
+ 	if (params->pid_file)
+ 		global->params.pid_file = os_strdup(params->pid_file);
+ 	if (params->ctrl_interface)
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -256,6 +256,11 @@ struct wpa_params {
+ 	 */
+ 	int match_iface_count;
+ #endif /* CONFIG_MATCH_IFACE */
++
++	/**
++	 * conf_file_prefix - Required configuration file name prefix
++	 */
++	const char *conf_file_prefix;
+ };
+ 
+ struct p2p_srv_bonjour {

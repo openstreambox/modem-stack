@@ -283,6 +283,9 @@ canon_tree_manifest() {
 	done )
 }
 
+# Basenames dpkg-source's default tar-ignore (-I) leaves out of a .debian.tar.xz.
+VCS_METADATA_RE='^[.](gitignore|gitattributes|gitmodules|gitreview|mailmap|bzrignore|cvsignore|hgignore|hgtags|hgsigs|mtn-ignore)$'
+
 # 4th link: prove the .debian.tar.xz's debian/ tree equals the pinned salsa tag's debian/
 # tree. The salsa tree comes from a shallow clone of salsa_tag (real run) or a `local:` dir
 # (offline fixtures). Fails closed naming the first differing path AND which field diverged.
@@ -330,8 +333,30 @@ verify_packaging_tree() {
 			if (sf[4]!=$4) { print $1 "\tsymlink-target\tsalsa=" sf[4] " debtar=" $4; next }
 			if (sf[5]!=$5) { print $1 "\tcontent-sha256\tsalsa=" sf[5] " debtar=" $5; next }
 		}
-		END { for (p in s) if (!(p in seen)) print p "\tmissing-entry\tin salsa tree but not in .debian.tar.xz tree" }
-	' "$salsa_man" "$deb_man" | LC_ALL=C sort)"
+		END {
+			for (p in s) if (!(p in seen)) {
+				n = split(p, parts, "/"); base = parts[n]
+				if (s[p] ~ /\tfile\t/ && base ~ vcsre)
+					print p "\tvcs-metadata-omitted\tin salsa tree only; dpkg-source drops it by default"
+				else
+					print p "\tmissing-entry\tin salsa tree but not in .debian.tar.xz tree"
+			}
+		}
+	' vcsre="$VCS_METADATA_RE" "$salsa_man" "$deb_man" | LC_ALL=C sort)"
+
+	# A regular file that only the salsa tree has is accepted when its name is one dpkg-source's
+	# default tar-ignore list leaves out of the .debian.tar.xz (an upload built with plain
+	# dpkg-source rather than gbp drops debian/.gitignore, for example). It is reported, never
+	# silently skipped. Every other divergence, including content, mode or type changes to such
+	# a file and any entry only the tarball has, still fails.
+	local omitted
+	omitted="$(printf '%s\n' "$diffout" | awk -F'\t' '$2=="vcs-metadata-omitted" { print $1 }')"
+	if [ -n "$omitted" ]; then
+		while IFS= read -r dpath; do
+			echo "  note [$src] debian_tree: '$dpath' is VCS metadata in the salsa tree only (dpkg-source default ignore); accepted"
+		done <<< "$omitted"
+		diffout="$(printf '%s\n' "$diffout" | awk -F'\t' 'NF && $2!="vcs-metadata-omitted"')"
+	fi
 
 	first="${diffout%%$'\n'*}"
 	if [ -n "$first" ]; then

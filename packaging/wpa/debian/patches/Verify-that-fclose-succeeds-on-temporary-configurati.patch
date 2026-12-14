@@ -1,0 +1,36 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sun, 23 Aug 2026 11:56:50 +0300
+Subject: Verify that fclose() succeeds on temporary configuration file
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=50e7efc698f9211717f484614e04f42e4f4f7878
+Bug-Debian: https://bugs.debian.org/1148985
+
+Writing the final data from buffers could fail at least in theory, so
+verify that fclose() returns success before proceeding with replacing
+the actual configuration file.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ wpa_supplicant/config_file.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
+index 8a8c3cc84e5c..d77a5b02e946 100644
+--- a/wpa_supplicant/config_file.c
++++ b/wpa_supplicant/config_file.c
+@@ -1960,7 +1960,12 @@ int wpa_config_write(const char *name, struct wpa_config *config)
+ 
+ 	os_fdatasync(f);
+ 
+-	fclose(f);
++	if (fclose(f) != 0) {
++		wpa_printf(MSG_DEBUG,
++			   "fclose() failed ton temporary configuration file: %s",
++			   strerror(errno));
++		ret = -1;
++	}
+ 
+ #ifdef ANDROID
+ 	if (!ret)
+-- 
+2.55.0
+

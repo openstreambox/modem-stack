@@ -200,10 +200,10 @@ index fa158e2..f02b717 100644
  
  
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
-index c98e074..30cc5c5 100644
+index f00f95c..b3e1a91 100644
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -2378,11 +2378,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
+@@ -2424,11 +2424,14 @@ void wpa_supplicant_associate(struct wpa_supplicant *wpa_s,
  	cwork->bss = bss;
  	cwork->ssid = ssid;
  	wpas_connect_work_set_bssid(cwork, ssid);
@@ -218,7 +218,7 @@ index c98e074..30cc5c5 100644
  }
  
  
-@@ -3652,6 +3655,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
+@@ -3698,6 +3701,11 @@ static void wpas_start_assoc_cb(struct wpa_radio_work *work, int deinit)
  	if (cwork->bss_removed || !wpas_valid_bss_ssid(wpa_s, bss, ssid) ||
  	    wpas_network_disabled(wpa_s, ssid)) {
  		wpa_dbg(wpa_s, MSG_DEBUG, "BSS/SSID entry for association not valid anymore - drop connection attempt");
@@ -230,7 +230,7 @@ index c98e074..30cc5c5 100644
  		wpas_connect_work_done(wpa_s);
  		return;
  	}
-@@ -6312,9 +6320,10 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
+@@ -6358,9 +6366,10 @@ void radio_remove_pending_work(struct wpa_supplicant *wpa_s, void *ctx)
  
  
  /*
@@ -244,7 +244,7 @@ index c98e074..30cc5c5 100644
   */
  static unsigned int radio_remove_pending_connect(
  	struct wpa_supplicant *wpa_s, const struct wpa_ssid *ssid,
-@@ -6331,15 +6340,21 @@ static unsigned int radio_remove_pending_connect(
+@@ -6377,15 +6386,21 @@ static unsigned int radio_remove_pending_connect(
  			continue;
  
  		cwork = work->ctx;
@@ -270,7 +270,7 @@ index c98e074..30cc5c5 100644
  		work->cb(work, 1);
  		radio_work_free(work);
  		removed++;
-@@ -6475,6 +6490,118 @@ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
+@@ -6521,6 +6536,118 @@ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
  }
  
  
@@ -390,10 +390,10 @@ index c98e074..30cc5c5 100644
  {
  	struct wpa_radio *radio = wpa_s->radio;
 diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
-index ea98523..4115f6a 100644
+index 135cdc4..c9af6d2 100644
 --- a/wpa_supplicant/wpa_supplicant_i.h
 +++ b/wpa_supplicant/wpa_supplicant_i.h
-@@ -396,6 +396,8 @@ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
+@@ -401,6 +401,8 @@ void wpas_connect_work_network_removed(struct wpa_supplicant *wpa_s,
  				       const struct wpa_ssid *ssid);
  void wpas_connect_work_set_bssid(struct wpa_connect_work *cwork,
  				 const struct wpa_ssid *ssid);
@@ -402,7 +402,7 @@ index ea98523..4115f6a 100644
  void wpas_network_bssid_written(struct wpa_supplicant *wpa_s,
  				struct wpa_ssid *ssid, bool changed);
  
-@@ -739,6 +741,8 @@ struct wpa_supplicant {
+@@ -744,6 +746,8 @@ struct wpa_supplicant {
  				     * field contains the target BSSID. */
  	int reassociate; /* reassociation requested */
  	bool roam_in_progress; /* roam in progress */
