@@ -20,10 +20,10 @@
 # must PASS with a note, and extra-salsa-entry (salsa has a non-VCS file the tarball lacks)
 # must still FAIL on missing-entry. The baseline-delta* fixtures cover a pin whose salsa tag
 # is not published yet: the exact pinned delta passes; an unlisted entry, a second differing field
-# of a listed file, a path that only equals a listed one as a number, a stale entry (also after a
-# blank line) and a missing or wrong expected tag fail. The real acceptance run
-# (verify-upstream-pins.sh with no flags) does the full network verification and is exercised by
-# ci/contract.sh, not here.
+# of a listed file, a path that only equals a listed one as a number or with its spaces collapsed,
+# a stale entry (also after a blank line) and a missing or wrong expected tag fail. The real
+# acceptance run (verify-upstream-pins.sh with no flags) does the full network verification and
+# is exercised by ci/contract.sh, not here.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -96,6 +96,8 @@ assert_reject baseline-delta-stale    salsa_baseline_delta "'control' \[content-
 assert_accept baseline-delta-all-fields   "'rules' \[content-sha256\] differs from the baseline tag as pinned" libqrtr-glib
 assert_reject baseline-delta-second-field debian_tree "'rules' \[content-sha256\]" libqrtr-glib
 assert_reject baseline-delta-literal-path debian_tree "'01' \[missing-entry\]" libqrtr-glib
+assert_accept baseline-delta-all-fields   "'a b' \[missing-entry\] differs from the baseline tag as pinned" libqrtr-glib
+assert_reject baseline-delta-path-spaces  salsa_baseline_delta "'a  b' \[missing-entry\] is pinned but" libqrtr-glib
 assert_reject baseline-delta-blank-line   salsa_baseline_delta "'control' \[content-sha256\] is pinned but" libqrtr-glib
 assert_reject baseline-delta-no-tag       salsa_tag "must name debian/1.4.0-1, got ''" libqrtr-glib
 assert_reject baseline-delta-wrong-tag    salsa_tag "must name debian/1.4.0-1, got 'debian/1.4.0-2'" libqrtr-glib

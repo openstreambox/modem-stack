@@ -1,8 +1,8 @@
 # FIXTURE, NOT A REAL PIN. Positive test for verify-upstream-pins.sh (unpublished salsa tag).
 # Reuses the libqrtr-glib artifacts of ../altered-salsa-tree/.
 # The local salsa tree, standing for the published baseline tag, has
-# two files the tarball lacks, 1 and 01, and a rules file that differs in mode and content.
-# The delta names all four differences.
+# three files the tarball lacks, 1, 01 and "a b", and a rules file that differs in mode and content.
+# The delta names all five differences.
 # Expected: exit 0 with a note per accepted entry.
 schema_version: 1
 sources:
@@ -22,6 +22,7 @@ sources:
     salsa_baseline_delta: |
       01 missing-entry
       1 missing-entry
+      a b missing-entry
       rules content-sha256
       rules executable-bit
     salsa_tag_sha: "b886af45dfcc1356748f93fd6db0abe1bb2ac581"

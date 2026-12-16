@@ -20,6 +20,7 @@ sources:
     salsa_baseline_tag: "debian/1.4.0-0"
     salsa_baseline_delta: |
       1 missing-entry
+      a b missing-entry
       rules content-sha256
       rules executable-bit
     salsa_tag_sha: "b886af45dfcc1356748f93fd6db0abe1bb2ac581"

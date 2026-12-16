@@ -21,6 +21,7 @@ sources:
     salsa_baseline_delta: |
       01 missing-entry
       1 missing-entry
+      a b missing-entry
       rules executable-bit
     salsa_tag_sha: "b886af45dfcc1356748f93fd6db0abe1bb2ac581"
     salsa_commit_sha: "0b45abffcc9fafeb50ecbe9ac6f78b94559112ed"

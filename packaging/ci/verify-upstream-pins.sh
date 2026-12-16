@@ -263,7 +263,8 @@ verify_source() {
 	salsa_repo="$(yaml_scalar "$src" salsa_repo)"
 	salsa_tag="$(yaml_scalar "$src" salsa_tag)"
 	baseline_tag="$(yaml_scalar "$src" salsa_baseline_tag)"
-	baseline_delta="$(yaml_block "$src" salsa_baseline_delta | norm_block)"
+	# Not norm_block: "a  b" and "a b" are different paths.
+	baseline_delta="$(yaml_block "$src" salsa_baseline_delta | awk 'NF' | sort)"
 	if [ -n "$baseline_tag" ]; then
 		# The expected tag decides when the strict comparison takes over, so a missing or
 		# mistyped name would keep the baseline in use for good. It must be the DEP-14 tag of
