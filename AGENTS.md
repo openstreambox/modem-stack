@@ -259,7 +259,7 @@ by `packaging/ci/verify-upstream-pins.sh` in an isolated `GNUPGHOME`. Current pi
 | libqmi | 1.38.0 | `debian/1.38.0-1` |
 | libqrtr-glib | 1.4.0 | `debian/1.4.0-1` |
 | network-manager | 1.52.1 | `debian/1.52.1-1` |
-| wpa | `hostap_2_10` | `debian/2%2.10-24+deb13u1` (trixie-security; `%` encodes the epoch `2:`) |
+| wpa | `hostap_2_10` | `debian/2%2.10-24+deb13u2` (trixie-security; `%` encodes the epoch `2:`; tag not published yet, so checked as deb13u1 plus `salsa_baseline_delta`) |
 
 Each pin carries a **four-link provenance chain**, all re-checked and failing closed with a
 named field on any drift:

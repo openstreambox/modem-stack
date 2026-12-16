@@ -1,0 +1,32 @@
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sun, 29 Nov 2026 19:42:52 +0200
+Subject: DPP: Discard DPP GAS requests in AP mode if no global DPP context
+Origin: https://git.w1.fi/cgit/hostap/commit/?id=18fe95a53a8a871922cc4413d8fa325370fcb095
+Bug-Debian: https://bugs.debian.org/1157127
+Bug-Debian-Security: https://security-tracker.debian.org/tracker/CVE-2026-149800
+
+For AP mode in wpa_supplicant, e.g., for P2P GO interfaces, the global
+DPP context does not exist support DPP functionality and this could
+result in dereferencing a NULL pointer in wpa_supplicant if an
+unexpected frame is received. Discard the received DPP GAS requests in
+such cases instead of trying to process them.
+
+Fixes: e00f780e2bdd ("DPP2: hostapd as TCP Relay")
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+(cherry picked from commit 371e4459145c45f41488a5b8785936d9d9cb1151)
+---
+ src/ap/dpp_hostapd.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+--- a/src/ap/dpp_hostapd.c
++++ b/src/ap/dpp_hostapd.c
+@@ -2046,6 +2046,9 @@ hostapd_dpp_gas_req_handler(struct hosta
+ 	if (!auth || (!auth->auth_success && !auth->reconfig_success) ||
+ 	    os_memcmp(sa, auth->peer_mac_addr, ETH_ALEN) != 0) {
+ #ifdef CONFIG_DPP2
++		/* Discard DPP GAS requests if there is no global DPP context */
++		if (!hapd->iface->interfaces || !hapd->iface->interfaces->dpp)
++			return NULL;
+ 		if (dpp_relay_rx_gas_req(hapd->iface->interfaces->dpp, sa, data,
+ 				     data_len) == 0) {
+ 			/* Response will be forwarded once received over TCP */

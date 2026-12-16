@@ -30,6 +30,9 @@ wpa_supplicant-option-to-restrict-configuration-file.patch
 bug1148985-restrict-dbus-config-prefix.patch
 EAP-FAST-Restrict-permission-to-the-PAC-file.patch
 EAP-FAST-Use-conf_file_prefix-as-a-constraint-for-PA.patch
+EAP-FAST-Fix-conf_file_prefix-check-for-PAC-file.patch
+EAP-FAST-Fix-conf_file_prefix-check-build-condition.patch
+DPP-Discard-DPP-GAS-requests-in-AP-mode-if-no-global.patch
 0020-Cancel-pending-connect-radio-work-when-network-is-re.patch
 0021-wpa-supplicant-Cancel-pending-connection-work-for-ev.patch
 0022-wpa-supplicant-Leave-network-BSSID-unchanged-when-pa.patch

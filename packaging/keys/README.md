@@ -18,7 +18,7 @@ and the manifest maps each source to its key via the `signer_key_file` field.
 | `63F6CCDF96229D09286B2AC325BF86524AFCC1E3.asc` | `63F6 CCDF 9622 9D09 286B  2AC3 25BF 8652 4AFC C1E3` | Guido Günther `<agx@sigxcpu.org>` (DebianOnMobile team) | libqmi 1.38.0-1, libqrtr-glib 1.4.0-1 |
 | `796DB393DC3FF40222B6EA22D3EBB5966BB99196.asc` | `796D B393 DC3F F402 22B6  EA22 D3EB B596 6BB9 9196` | Arnaud Ferraris `<arnaud.ferraris@gmail.com>` (DebianOnMobile team) | modemmanager 1.24.2-2, libmbim 1.34.0-1 |
 | `09B3AC2ECB169C904345CC546AE1DF0D608F22DC.asc` | `09B3 AC2E CB16 9C90 4345  CC54 6AE1 DF0D 608F 22DC` | Michael Biebl `<email@michaelbiebl.de>` (utopia team) | network-manager 1.52.1-1 |
-| `4644409808C171E05531DDEE054CB8F31343CF44.asc` | `4644 4098 08C1 71E0 5531  DDEE 054C B8F3 1343 CF44` | Salvatore Bonaccorso `<carnil@debian.org>` (Debian Security Team; signing subkey of primary `04A4 407C B914 2C23 030C  17AE 789D 6F05 7FD8 63FE`) | wpa 2:2.10-24+deb13u1 |
+| `4644409808C171E05531DDEE054CB8F31343CF44.asc` | `4644 4098 08C1 71E0 5531  DDEE 054C B8F3 1343 CF44` | Salvatore Bonaccorso `<carnil@debian.org>` (Debian Security Team; signing subkey of primary `04A4 407C B914 2C23 030C  17AE 789D 6F05 7FD8 63FE`) | wpa 2:2.10-24+deb13u2 |
 
 > **network-manager and wpa keys (2026-12-01).** Fetched the same way as below, from
 > `hkps://keyring.debian.org`, and exported with `--export-options export-minimal`. Each
@@ -31,6 +31,7 @@ and the manifest maps each source to its key via the `signer_key_file` field.
 > `hkps://keyring.debian.org` the same way; `VALIDSIG` names the signing subkey
 > `4644…CF44` (primary `04A4…63FE`, expiry 2027-08-02), which is the pinned fingerprint. The
 > previous wpa signer's key (`83DC…7261`, Andrej Shadura) is no longer referenced and was removed.
+> `2:2.10-24+deb13u2` (2026-12-16) is signed by the same subkey, so no key changed.
 
 > **Signer swap at the 1.24.2 / 1.34.0 / 1.38.0 / 1.4.0 bump:** whichever DebianOnMobile DD
 > sponsors an upload signs that revision's `.dsc`, so the per-source signer can change between

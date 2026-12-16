@@ -25,8 +25,8 @@
 #   (f) packaging-only revision debian/1.24.2-3         => `behind`, bump names the packaging tag
 #   (g) fence: the script cannot mutate pins or dispatch a build (comment-stripped source scan,
 #       with a non-vacuity control)
-#   (h) suite-tracked: trixie-security ships wpa 2:2.10-24+deb13u2 (one above the pinned
-#       deb13u1) => `behind (trixie-security 2:2.10-24+deb13u2)`, the body says to rebuild as
+#   (h) suite-tracked: trixie-security ships wpa 2:2.10-24+deb13u3 (one above the pinned
+#       deb13u2) => `behind (trixie-security 2:2.10-24+deb13u3)`, the body says to rebuild as
 #       `<that>+ceralive.N`
 #   (i) suite-tracked: an equal or older revision in another suite, and a newer upstream
 #       network-manager tag the suite does not ship => `current`
@@ -280,19 +280,19 @@ done
 echo
 echo "== (h) suite-tracked: a Debian security update of wpa => behind, rebuild on it =="
 CASE_H="$WORK/fx-suite-security"; seed_baseline "$CASE_H"
-add_sources "$CASE_H/trixie-security.Sources" "wpa 2:2.10-24+deb13u2"
+add_sources "$CASE_H/trixie-security.Sources" "wpa 2:2.10-24+deb13u3"
 run_case suitesecurity "$CASE_H"
 assert_exit suitesecurity 10
-assert_verdict suitesecurity wpa "behind (trixie-security 2:2.10-24+deb13u2)"
+assert_verdict suitesecurity wpa "behind (trixie-security 2:2.10-24+deb13u3)"
 assert_verdict suitesecurity network-manager current
 assert_verdict suitesecurity modemmanager current
-assert_body_has suitesecurity wpa "debian/2%2.10-24+deb13u1" "trixie-security: 2:2.10-24+deb13u2" "2:2.10-24+deb13u2+ceralive.N"
+assert_body_has suitesecurity wpa "debian/2%2.10-24+deb13u2" "trixie-security: 2:2.10-24+deb13u3" "2:2.10-24+deb13u3+ceralive.N"
 
 echo
 echo "== (i) suite-tracked: equal/older suite revisions and an unshipped upstream release => current =="
 CASE_I="$WORK/fx-suite-current"; seed_baseline "$CASE_I"
 add_sources "$CASE_I/trixie-updates.Sources" "network-manager 1.52.1-1"
-add_sources "$CASE_I/trixie-security.Sources" "network-manager 1.52.0-1+deb13u9" "wpa 2:2.10-24+deb13u1"
+add_sources "$CASE_I/trixie-security.Sources" "network-manager 1.52.0-1+deb13u9" "wpa 2:2.10-24+deb13u2"
 mk_tags "$CASE_I/network-manager.upstream.tags" 1.52.1 1.54.0
 mk_tags "$CASE_I/network-manager.salsa.tags" debian/1.52.1-1 debian/1.54.0-1
 run_case suitecurrent "$CASE_I"
