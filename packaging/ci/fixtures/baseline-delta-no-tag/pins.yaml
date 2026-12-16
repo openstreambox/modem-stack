@@ -1,0 +1,31 @@
+# FIXTURE, NOT A REAL PIN. Negative test for verify-upstream-pins.sh (unpublished salsa tag).
+# Reuses the libqrtr-glib artifacts of ../altered-salsa-tree/.
+# The pin has a baseline but no salsa_tag, so it could never switch to the strict comparison.
+# Expected: FAIL [libqrtr-glib] salsa_tag: … (exit 1).
+schema_version: 1
+sources:
+  libqrtr-glib:
+    upstream_tag: "1.4.0"
+    upstream_repo: "https://gitlab.freedesktop.org/mobile-broadband/libqrtr-glib.git"
+    upstream_tag_sha: "459c2042c24b21cb9f05ee0f318b5e6203a2e5c4"
+    upstream_commit_sha: "69791f8f2a092d0ec8eb83cbe51dfc3d157c3079"
+    signer_fingerprint: "63F6CCDF96229D09286B2AC325BF86524AFCC1E3"
+    signer_key_file: "keys/63F6CCDF96229D09286B2AC325BF86524AFCC1E3.asc"
+    orig_tar_name: "libqrtr-glib_1.4.0.orig.tar.gz"
+    orig_tar_url: "local:../altered-salsa-tree/libqrtr-glib_1.4.0.orig.tar.gz"
+    orig_tar_sha256: "b57068934577b0070c2f180f3dfcd115ce19efec10aeaf877b8a99c9226aaa2c"
+    salsa_repo: "local:../extra-salsa-entry/salsa-tree"
+    salsa_baseline_tag: "debian/1.4.0-0"
+    salsa_baseline_delta: |
+      README.source missing-entry
+    salsa_tag_sha: "b886af45dfcc1356748f93fd6db0abe1bb2ac581"
+    salsa_commit_sha: "0b45abffcc9fafeb50ecbe9ac6f78b94559112ed"
+    dsc_url: "local:../altered-salsa-tree/libqrtr-glib.dsc"
+    dsc_sha256: "736ff0cf0aeb5e78f5d8fcf2858733b7ad5a2d06647b83a50dfb6d3b03d01659"
+    dsc_signer: "Guido Günther <agx@sigxcpu.org>"
+    debian_tar_name: "libqrtr-glib_1.4.0-1.debian.tar.xz"
+    debian_tar_url: "local:../altered-salsa-tree/libqrtr-glib_1.4.0-1.debian.tar.xz"
+    debian_tar_sha256: "3feec39c03c29824a6ce30b3beff6188501e771abca44eff64d9a267f0598241"
+    dsc_checksums_sha256: |
+      b57068934577b0070c2f180f3dfcd115ce19efec10aeaf877b8a99c9226aaa2c 29521 libqrtr-glib_1.4.0.orig.tar.gz
+      3feec39c03c29824a6ce30b3beff6188501e771abca44eff64d9a267f0598241 5084 libqrtr-glib_1.4.0-1.debian.tar.xz

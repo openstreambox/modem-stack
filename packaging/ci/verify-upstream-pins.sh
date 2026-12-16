@@ -23,10 +23,10 @@
 #
 # SALSA TAG NOT PUBLISHED YET (opt-in per source, used for security uploads)
 #   The Debian security archive can carry a revision before its packaging repository has the
-#   tag. Such a pin keeps the expected name in `salsa_tag` and adds `salsa_baseline_tag` (the
-#   newest published tag; `salsa_tag_sha` / `salsa_commit_sha` then pin THAT tag) and
-#   `salsa_baseline_delta`, one `<path> <difference>` line per entry by which the signed
-#   .debian.tar.xz differs from the baseline. The delta must match exactly: an unlisted
+#   tag. Such a pin keeps the expected name in `salsa_tag` (it must be the DEP-14 tag of the
+#   .dsc's version) and adds `salsa_baseline_tag` (the newest published tag; `salsa_tag_sha` /
+#   `salsa_commit_sha` then pin THAT tag) and `salsa_baseline_delta`, one `<path> <difference>`
+#   line per difference between the signed .debian.tar.xz and the baseline. The delta must match exactly: an unlisted
 #   difference fails, and so does a listed one that is not there. Every accepted entry is
 #   printed. Once the expected tag exists it is compared strictly and the baseline is ignored.
 #   A pin without `salsa_baseline_tag` still fails when its tag is missing.
@@ -106,11 +106,14 @@ yaml_scalar() {
 	' "$MANIFEST"
 }
 # Block-literal field:  sources.<src>.<field>: |  ->  its 6-space-indented lines, dedented.
+# A blank or comment line at a lower indent does not end the block: stopping there would drop
+# the entries after it without a word.
 yaml_block() {
 	awk -v src="$1" -v key="$2" '
 		$0 ~ "^  " src ":[ \t]*$" { inblk=1; next }
 		inblk && incontent && /^      / { s=$0; sub(/^      /, "", s); print s; next }
-		inblk && incontent && !/^      / { incontent=0 }
+		inblk && incontent && /^[ \t]*(#|$)/ { next }
+		inblk && incontent { incontent=0 }
 		inblk && /^  [^ ]/ { inblk=0 }
 		inblk && /^[^ ]/   { inblk=0 }
 		inblk && $0 ~ "^    " key ":[ \t]*\\|[ \t]*$" { incontent=1; next }
@@ -262,6 +265,13 @@ verify_source() {
 	baseline_tag="$(yaml_scalar "$src" salsa_baseline_tag)"
 	baseline_delta="$(yaml_block "$src" salsa_baseline_delta | norm_block)"
 	if [ -n "$baseline_tag" ]; then
+		# The expected tag decides when the strict comparison takes over, so a missing or
+		# mistyped name would keep the baseline in use for good. It must be the DEP-14 tag of
+		# the version in the verified .dsc.
+		local want_salsa_tag
+		want_salsa_tag="debian/$(awk '/^Version:/ { print $2; exit }' "$dsc" | tr ':~' '%_')"
+		[ "$salsa_tag" = "$want_salsa_tag" ] \
+			|| fail "$src" salsa_tag "a pin with salsa_baseline_tag must name $want_salsa_tag, got '$salsa_tag'"
 		[ "$baseline_tag" != "$salsa_tag" ] \
 			|| fail "$src" salsa_baseline_tag "names the expected tag $salsa_tag itself"
 		[ -n "$baseline_delta" ] \
@@ -372,9 +382,11 @@ verify_packaging_tree() {
 			if (!($1 in s)) { print $1 "\textra-entry\tin .debian.tar.xz tree but not in salsa tree"; next }
 			split(s[$1], sf, "\t")
 			if (sf[2]!=$2) { print $1 "\tfile-type\tsalsa=" sf[2] " debtar=" $2; next }
-			if (sf[3]!=$3) { print $1 "\texecutable-bit\tsalsa=" sf[3] " debtar=" $3; next }
-			if (sf[4]!=$4) { print $1 "\tsymlink-target\tsalsa=" sf[4] " debtar=" $4; next }
-			if (sf[5]!=$5) { print $1 "\tcontent-sha256\tsalsa=" sf[5] " debtar=" $5; next }
+			# Same type: report every field that differs, not only the first. "" forces a
+			# string compare; awk would compare two number-like fields as numbers.
+			if (sf[3]""!=$3"") print $1 "\texecutable-bit\tsalsa=" sf[3] " debtar=" $3
+			if (sf[4]""!=$4"") print $1 "\tsymlink-target\tsalsa=" sf[4] " debtar=" $4
+			if (sf[5]""!=$5"") print $1 "\tcontent-sha256\tsalsa=" sf[5] " debtar=" $5
 		}
 		END {
 			for (p in s) if (!(p in seen)) {
@@ -401,13 +413,22 @@ verify_packaging_tree() {
 		diffout="$(printf '%s\n' "$diffout" | awk -F'\t' 'NF && $2!="vcs-metadata-omitted"')"
 	fi
 
-	# Baseline comparison: take out exactly the pinned `<path> <difference>` entries.
+	# Baseline comparison: take out exactly the pinned `<path> <difference>` entries, one line
+	# each. Paths are compared as literal strings ("1" is not "01").
 	if [ -n "$delta" ]; then
-		local entry dkind rest
+		local entry dkind prefix line rest matched
 		while IFS= read -r entry; do
 			dpath="${entry% *}"; dkind="${entry##* }"
-			rest="$(printf '%s\n' "$diffout" | awk -F'\t' -v p="$dpath" -v k="$dkind" 'NF && !($1==p && $2==k)')"
-			[ "$rest" != "$diffout" ] \
+			prefix="$dpath"$'\t'"$dkind"$'\t'
+			rest=""; matched=0
+			while IFS= read -r line; do
+				if [ "${line:0:${#prefix}}" = "$prefix" ]; then
+					matched=$((matched + 1))
+				elif [ -n "$line" ]; then
+					rest+="${rest:+$'\n'}$line"
+				fi
+			done <<< "$diffout"
+			[ "$matched" -eq 1 ] \
 				|| fail "$src" salsa_baseline_delta "'$dpath' [$dkind] is pinned but the trees do not differ that way"
 			echo "  note [$src] debian_tree: '$dpath' [$dkind] differs from the baseline tag as pinned"
 			diffout="$rest"
