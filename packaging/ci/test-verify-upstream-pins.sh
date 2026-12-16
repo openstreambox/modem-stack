@@ -18,7 +18,8 @@
 # targets. Two more fixtures pin the one tolerated tree difference: vcs-metadata-salsa-tree
 # (salsa has debian/.gitignore, which dpkg-source leaves out of a .debian.tar.xz by default)
 # must PASS with a note, and extra-salsa-entry (salsa has a non-VCS file the tarball lacks)
-# must still FAIL on missing-entry. The real acceptance run (verify-upstream-pins.sh with no flags) does the full
+# must still FAIL on missing-entry. Three baseline-delta* fixtures cover a pin whose salsa tag is
+# not published yet: the exact pinned delta passes, an unlisted or a stale entry fails. The real acceptance run (verify-upstream-pins.sh with no flags) does the full
 # network verification and is exercised by ci/contract.sh, not here.
 set -uo pipefail
 
@@ -85,9 +86,13 @@ assert_reject altered-orig       orig_tar_sha256    "checksum mismatch"
 assert_reject altered-salsa-tree debian_tree        "executable-bit"     libqrtr-glib
 assert_reject extra-salsa-entry  debian_tree        "missing-entry"      libqrtr-glib
 assert_accept vcs-metadata-salsa-tree "'.gitignore' is VCS metadata"     libqrtr-glib
+# A pin whose salsa tag is not published yet: exactly the pinned delta to the baseline tag.
+assert_accept baseline-delta          "'README.source' \[missing-entry\] differs from the baseline tag as pinned" libqrtr-glib
+assert_reject baseline-delta-unlisted debian_tree          "'NOT-LISTED'" libqrtr-glib
+assert_reject baseline-delta-stale    salsa_baseline_delta "'control' \[content-sha256\] is pinned but" libqrtr-glib
 
 if [ "$rc" -eq 0 ]; then
-	echo "PASS: verify-upstream-pins fails closed on wrong-signer / altered-.dsc / altered-.orig.tar / altered-salsa-tree / extra-salsa-entry, accepts VCS-metadata-only salsa files"
+	echo "PASS: verify-upstream-pins fails closed on wrong-signer / altered-.dsc / altered-.orig.tar / altered-salsa-tree / extra-salsa-entry / unlisted or stale baseline delta, accepts VCS-metadata-only salsa files and an exact baseline delta"
 else
 	echo "FAIL: fail-closed contract violated"
 fi

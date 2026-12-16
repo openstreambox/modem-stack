@@ -21,6 +21,16 @@
 #                  bit, symlink target, content sha256). Stronger than `diff -r` — it also
 #                  catches exec-bit and symlink-target drift. Chain closed.
 #
+# SALSA TAG NOT PUBLISHED YET (opt-in per source, used for security uploads)
+#   The Debian security archive can carry a revision before its packaging repository has the
+#   tag. Such a pin keeps the expected name in `salsa_tag` and adds `salsa_baseline_tag` (the
+#   newest published tag; `salsa_tag_sha` / `salsa_commit_sha` then pin THAT tag) and
+#   `salsa_baseline_delta`, one `<path> <difference>` line per entry by which the signed
+#   .debian.tar.xz differs from the baseline. The delta must match exactly: an unlisted
+#   difference fails, and so does a listed one that is not there. Every accepted entry is
+#   printed. Once the expected tag exists it is compared strictly and the baseline is ignored.
+#   A pin without `salsa_baseline_tag` still fails when its tag is missing.
+#
 # ALL GPG work happens in a throwaway isolated GNUPGHOME (mktemp -d, 0700, rm -rf on exit).
 # The caller's ~/.gnupg is never touched or read.
 #
@@ -58,7 +68,7 @@ while [ $# -gt 0 ]; do
 		--source)     ONLY_SOURCE="${2-}"; shift 2 ;;
 		--no-lineage) DO_LINEAGE=0; shift ;;
 		--keys-base)  KEYS_BASE="${2-}"; shift 2 ;;
-		-h|--help)    sed -n '2,40p' "${BASH_SOURCE[0]}"; exit 0 ;;
+		-h|--help)    sed -n '2,50p' "${BASH_SOURCE[0]}"; exit 0 ;;
 		-*)           echo "verify-upstream-pins: unknown option '$1'" >&2; exit 2 ;;
 		*)            MANIFEST="$1"; shift ;;
 	esac
@@ -219,8 +229,10 @@ verify_source() {
 			"$(yaml_scalar "$src" upstream_repo)" "$(yaml_scalar "$src" upstream_tag)" \
 			"$(yaml_scalar "$src" upstream_tag_sha)" "$(yaml_scalar "$src" upstream_commit_sha)" \
 			upstream
+		local salsa_pinned_tag; salsa_pinned_tag="$(yaml_scalar "$src" salsa_baseline_tag)"
+		[ -n "$salsa_pinned_tag" ] || salsa_pinned_tag="$(yaml_scalar "$src" salsa_tag)"
 		verify_lineage "$src" \
-			"$(yaml_scalar "$src" salsa_repo)" "$(yaml_scalar "$src" salsa_tag)" \
+			"$(yaml_scalar "$src" salsa_repo)" "$salsa_pinned_tag" \
 			"$(yaml_scalar "$src" salsa_tag_sha)" "$(yaml_scalar "$src" salsa_commit_sha)" \
 			salsa
 	fi
@@ -244,10 +256,30 @@ verify_source() {
 	local got_deb; got_deb="$(sha256sum "$deb" | awk '{print $1}')"
 	[ "$got_deb" = "$deb_sha256" ] \
 		|| fail "$src" debian_tar_sha256 "checksum mismatch — expected $deb_sha256, got $got_deb"
-	verify_packaging_tree "$src" "$deb" \
-		"$(yaml_scalar "$src" salsa_repo)" "$(yaml_scalar "$src" salsa_tag)"
+	local salsa_repo salsa_tag baseline_tag baseline_delta tree_note=""
+	salsa_repo="$(yaml_scalar "$src" salsa_repo)"
+	salsa_tag="$(yaml_scalar "$src" salsa_tag)"
+	baseline_tag="$(yaml_scalar "$src" salsa_baseline_tag)"
+	baseline_delta="$(yaml_block "$src" salsa_baseline_delta | norm_block)"
+	if [ -n "$baseline_tag" ]; then
+		[ "$baseline_tag" != "$salsa_tag" ] \
+			|| fail "$src" salsa_baseline_tag "names the expected tag $salsa_tag itself"
+		[ -n "$baseline_delta" ] \
+			|| fail "$src" salsa_baseline_delta "salsa_baseline_tag is set but the delta is empty"
+		if salsa_tag_published "$src" "$salsa_repo" "$salsa_tag"; then
+			echo "  note [$src] salsa_baseline_tag: $salsa_tag is published now; compared against it, drop the baseline fields"
+			baseline_delta=""
+		else
+			echo "  note [$src] salsa_tag: $salsa_tag is NOT published; comparing with $baseline_tag plus the pinned delta"
+			salsa_tag="$baseline_tag"
+			tree_note=" (baseline $baseline_tag plus pinned delta; $(yaml_scalar "$src" salsa_tag) is not published)"
+		fi
+	elif [ -n "$baseline_delta" ]; then
+		fail "$src" salsa_baseline_delta "set without salsa_baseline_tag"
+	fi
+	verify_packaging_tree "$src" "$deb" "$salsa_repo" "$salsa_tag" "$baseline_delta"
 
-	echo "ok   [$src] lineage + .dsc signature + checksums + .orig.tar + debian/ tree verified"
+	echo "ok   [$src] lineage + .dsc signature + checksums + .orig.tar + debian/ tree verified$tree_note"
 }
 
 # git ls-remote a tag and confirm both the tag-object SHA and the peeled commit SHA.
@@ -263,6 +295,17 @@ verify_lineage() {
 		|| fail "$src" "${which}_tag_sha" "$tag object is $got_tag, pin expects $want_tag"
 	[ "$got_commit" = "$want_commit" ] \
 		|| fail "$src" "${which}_commit_sha" "$tag commit is $got_commit, pin expects $want_commit"
+}
+
+# 0 if the salsa repository has the tag, 1 if it answered and has not. A repository that cannot
+# be read fails the run: a network error must never count as "not published". An offline
+# `local:` fixture tree stands for the baseline tag.
+salsa_tag_published() {
+	local src="$1" repo="$2" tag="$3" out
+	case "$repo" in local:*) return 1 ;; esac
+	out="$(git ls-remote --tags "$repo" "refs/tags/$tag" 2>/dev/null)" \
+		|| fail "$src" salsa_repo "could not list the tags of $repo"
+	[ -n "$out" ]
 }
 
 # Canonical metadata manifest of a debian/ tree, one line per entry, tab-separated:
@@ -290,7 +333,7 @@ VCS_METADATA_RE='^[.](gitignore|gitattributes|gitmodules|gitreview|mailmap|bzrig
 # tree. The salsa tree comes from a shallow clone of salsa_tag (real run) or a `local:` dir
 # (offline fixtures). Fails closed naming the first differing path AND which field diverged.
 verify_packaging_tree() {
-	local src="$1" deb="$2" salsa_repo="$3" salsa_tag="$4"
+	local src="$1" deb="$2" salsa_repo="$3" salsa_tag="$4" delta="$5"
 
 	local deb_extract="$WORKDIR/debtree-$src"
 	rm -rf "$deb_extract"; mkdir -p "$deb_extract"
@@ -349,7 +392,7 @@ verify_packaging_tree() {
 	# dpkg-source rather than gbp drops debian/.gitignore, for example). It is reported, never
 	# silently skipped. Every other divergence, including content, mode or type changes to such
 	# a file and any entry only the tarball has, still fails.
-	local omitted
+	local omitted dpath
 	omitted="$(printf '%s\n' "$diffout" | awk -F'\t' '$2=="vcs-metadata-omitted" { print $1 }')"
 	if [ -n "$omitted" ]; then
 		while IFS= read -r dpath; do
@@ -358,9 +401,22 @@ verify_packaging_tree() {
 		diffout="$(printf '%s\n' "$diffout" | awk -F'\t' 'NF && $2!="vcs-metadata-omitted"')"
 	fi
 
+	# Baseline comparison: take out exactly the pinned `<path> <difference>` entries.
+	if [ -n "$delta" ]; then
+		local entry dkind rest
+		while IFS= read -r entry; do
+			dpath="${entry% *}"; dkind="${entry##* }"
+			rest="$(printf '%s\n' "$diffout" | awk -F'\t' -v p="$dpath" -v k="$dkind" 'NF && !($1==p && $2==k)')"
+			[ "$rest" != "$diffout" ] \
+				|| fail "$src" salsa_baseline_delta "'$dpath' [$dkind] is pinned but the trees do not differ that way"
+			echo "  note [$src] debian_tree: '$dpath' [$dkind] differs from the baseline tag as pinned"
+			diffout="$rest"
+		done <<< "$delta"
+	fi
+
 	first="${diffout%%$'\n'*}"
 	if [ -n "$first" ]; then
-		local dpath dfield ddetail
+		local dfield ddetail
 		dpath="$(printf '%s' "$first" | cut -f1)"
 		dfield="$(printf '%s' "$first" | cut -f2)"
 		ddetail="$(printf '%s' "$first" | cut -f3-)"
