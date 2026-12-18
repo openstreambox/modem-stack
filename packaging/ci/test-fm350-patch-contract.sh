@@ -8,6 +8,8 @@ CREG_PATCH="$HERE/../ModemManager/debian/patches/$CREG_PATCH_NAME"
 SERIES="$HERE/../ModemManager/debian/patches/series"
 REATTACH_PATCH_NAME="0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-context.patch"
 REATTACH_PATCH="$HERE/../ModemManager/debian/patches/$REATTACH_PATCH_NAME"
+ATTACH_SET_PATCH_NAME="0006-fm350gl-cycle-the-radio-after-the-attach-context-is-written-while-detached.patch"
+ATTACH_SET_PATCH="$HERE/../ModemManager/debian/patches/$ATTACH_SET_PATCH_NAME"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -111,6 +113,26 @@ for t in test_attach_refusal_from_modem_reply test_reattach_never_drops_a_connec
 	grep -Fq "$t);" "$REATTACH_PATCH" || fail "radio-cycle patch lost its test $t"
 done
 
+grep -Fxq "$ATTACH_SET_PATCH_NAME" "$SERIES" ||
+	fail 'series lost the radio cycle after the FM350 attach context is written while detached'
+[ -f "$ATTACH_SET_PATCH" ] || fail "missing $ATTACH_SET_PATCH_NAME"
+attach_set_line=$(grep -Fxn "$ATTACH_SET_PATCH_NAME" "$SERIES" | cut -d: -f1)
+[ "$attach_set_line" -gt "$reattach_line" ] ||
+	fail "$ATTACH_SET_PATCH_NAME must apply after $REATTACH_PATCH_NAME, whose radio cycle it reuses"
+# The module's own attach reading decides, under the operation lock, and a connecting bearer is never cycled.
+grep -Fq '+                              "+CGATT?",' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle no longer reads +CGATT? before touching the radio'
+grep -Fq '+    mm_base_modem_operation_lock (MM_BASE_MODEM (self),' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle no longer takes the operation lock'
+grep -Fq '+    if (connected_bearers > 0 || connecting_bearers > 0)' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle may run under a connected or connecting bearer'
+if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$ATTACH_SET_PATCH"; then
+	fail 'FM350 attach-context cycle restarts the module instead of cycling the radio'
+fi
+for t in test_attach_set_never_under_a_bearer test_attach_set_only_on_the_attach_context test_cgatt_response_invalid; do
+	grep -Fq "$t);" "$ATTACH_SET_PATCH" || fail "attach-context patch lost its test $t"
+done
+
 printf 'PASS: FM350 patch preserves the hardware-required Z0 first-enable override\n'
 
 printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression test\n'
@@ -118,3 +140,5 @@ printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression
 printf 'PASS: series keeps the two-digit AcT registration fix, its replay and collision tests\n'
 
 printf 'PASS: series keeps the bounded radio cycle after CME 5847 on the attach context, and its tests\n'
+
+printf 'PASS: series keeps the radio cycle after the attach context is written while detached, and its tests\n'

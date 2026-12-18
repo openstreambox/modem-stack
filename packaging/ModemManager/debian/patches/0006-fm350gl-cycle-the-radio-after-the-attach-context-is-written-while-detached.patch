@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paul Golmann <mail@pje-web.de>
+Date: Fri, 18 Dec 2026 23:30:00 +0100
+Subject: [PATCH] fm350gl: cycle the radio after the attach context is written
+ while detached
+
+Description: Cycle the radio after the attach context is written while detached
+ A wrong APN in the FM350-GL's attach context (cid 0) leaves the module
+ detached and searching (+CGATT: 0) for good. It reads the attach context
+ again only when its radio comes back on, and a connection attempt on a
+ modem that isn't registered stops at registration (+COPS=0, up to 120 s
+ on the AT port) and never reaches the activation whose CME 5847 starts
+ the radio cycle of 0005. Writing the right APN through the profile manager
+ therefore did nothing until a module restart.
+ .
+ Now, when the profile manager stores the attach context on an enabled
+ modem with no bearer connected or connecting, the plugin takes the
+ modem's operation lock and reads +CGATT?. Attached: nothing happens.
+ Detached or unreadable: the radio cycles once (+CFUN=4, +CFUN=1, +CFUN?
+ must read 1, as in 0005), and the module attaches with the context as now
+ written. The lock is held for at most 30 s. The store completes when the
+ cycle has ended and succeeds whatever the radio did. A connection attempt
+ stores its own context while its bearer is connecting, so that path is
+ unchanged. +CGATT? decides and not the registration state ModemManager
+ last saw, which can still read registered after the module lost its
+ attach.
+ .
+ Not offered upstream yet.
+Author: Paul Golmann <mail@pje-web.de>
+Forwarded: no
+Last-Update: 2026-12-18
+
+See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.6.
+---
+  .../fm350gl/mm-broadband-modem-fm350gl.c      | 244 +++++++++++++++++-
+  .../fm350gl/mm-broadband-modem-fm350gl.h      |   3 +
+  .../fm350gl/mm-modem-helpers-fm350gl.c        |  72 ++++++
+  .../fm350gl/mm-modem-helpers-fm350gl.h        |  34 +++
+  .../tests/test-modem-helpers-fm350gl.c        |  81 ++++++
+  5 files changed, 431 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+index 689ba42..7a38b5f 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+@@ -17,16 +17,20 @@
+ #include "mm-broadband-modem-fm350gl.h"
+ #include "mm-iface-modem.h"
+ #include "mm-iface-modem-3gpp.h"
++#include "mm-iface-modem-3gpp-profile-manager.h"
+ #include "mm-log-object.h"
+ #include "mm-modem-helpers.h"
+ #include "mm-modem-helpers-fm350gl.h"
+ 
+ static void iface_modem_init (MMIfaceModemInterface *iface);
++static void iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface);
+ 
+-static MMIfaceModemInterface *iface_modem_parent;
++static MMIfaceModemInterface                   *iface_modem_parent;
++static MMIfaceModem3gppProfileManagerInterface *iface_modem_3gpp_profile_manager_parent;
+ 
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemFm350gl, mm_broadband_modem_fm350gl, MM_TYPE_BROADBAND_MODEM, 0,
+-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init))
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_PROFILE_MANAGER, iface_modem_3gpp_profile_manager_init))
+ 
+ static void
+ enabling_modem_init (MMBroadbandModem   *self,
+@@ -418,12 +422,27 @@ unlock (MMBroadbandModemFm350gl *self)
+     }
+ }
+ 
++/* A store of the attach context waits for the cycle it started. The
++ * context is stored either way: the store succeeds whatever the radio did. */
++static void
++attach_set_complete (MMBroadbandModemFm350gl *self)
++{
++    GTask *task;
++
++    task = g_steal_pointer (&self->attach_set_task);
++    if (task) {
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++    }
++}
++
+ /* Ends the cycle: releases the operation lock if held. */
+ static void
+ reattach_finish (MMBroadbandModemFm350gl *self)
+ {
+     unlock (self);
+     self->reattach_pending = FALSE;
++    attach_set_complete (self);
+ }
+ 
+ /* The radio may be off: publish what was observed, so that the next enable
+@@ -613,7 +632,7 @@ operation_lock_ready (MMBaseModem             *modem,
+     self->reattach_operation_id = mm_base_modem_operation_lock_finish (modem, res, &error);
+     if (self->reattach_operation_id < 0) {
+         mm_obj_msg (self, "not touching the radio: %s", error->message);
+-        self->reattach_pending = FALSE;
++        reattach_finish (self);
+         return;
+     }
+ 
+@@ -743,6 +762,216 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
+     self->reattach_exhausted_logged = FALSE;
+ }
+ 
++/*****************************************************************************/
++/* Re-attach after the attach context is written while detached
++ *
++ * A wrong APN in the attach context leaves the module detached and
++ * searching: it reads the attach context again only when its radio comes
++ * back on, and a connection attempt on a modem that isn't registered never
++ * gets as far as the activation that would report CME 5847. So when the
++ * profile manager stores the attach context and the module turns out to be
++ * detached, the radio is cycled once, the same way as after CME 5847, and
++ * the module attaches with the context as now written.
++ *
++ * - It runs only for a store of the attach context on an enabled modem with
++ *   no bearer connected or connecting: a connection attempt stores its own
++ *   context, and that path stays as it is.
++ * - Once the operation lock is held, +CGATT? decides, not the registration
++ *   state ModemManager last saw: a module that lost its attach can still
++ *   look registered there. Attached (1): nothing happens. Detached (0) or
++ *   unreadable: the radio cycles. The lock is held for at most
++ *   ATTACH_CHECK_TIMEOUT_SECS + 27 s = 30 s.
++ * - The store completes once the cycle has ended, so the caller knows the
++ *   radio is back (or what it read) when its request returns. The store
++ *   itself succeeds whatever the radio did.
++ * - A cycle that is already pending, for this or for CME 5847, is not
++ *   doubled; it does not count towards the CME 5847 cycles either. */
++
++#define ATTACH_CHECK_TIMEOUT_SECS 3
++
++typedef struct {
++    gint            profile_id;
++    MMBearerApnType apn_type;
++} StoredProfile;
++
++static void
++attach_check_ready (MMBaseModem             *modem,
++                    GAsyncResult            *res,
++                    MMBroadbandModemFm350gl *self)
++{
++    const gchar       *response;
++    g_autoptr(GError)  error = NULL;
++    gboolean           attached = FALSE;
++
++    self->reattach_at_in_flight = FALSE;
++    response = mm_base_modem_at_command_finish (modem, res, &error);
++    if (stopping (self)) {
++        reattach_finish (self);
++        return;
++    }
++    if (response && mm_fm350gl_parse_cgatt_response (response, &attached, &error) && attached) {
++        mm_obj_msg (self, "attach context written; the module is attached, no radio cycle");
++        reattach_finish (self);
++        return;
++    }
++
++    if (error)
++        mm_obj_msg (self, "attach context written; attach state unreadable (%s), cycling the radio", error->message);
++    else
++        mm_obj_msg (self, "attach context written while detached; cycling the radio so the module attaches with it");
++    self->reattach_at_in_flight = TRUE;
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CFUN=4",
++                              CFUN_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) radio_off_ready,
++                              self);
++}
++
++/* Why the radio can't be touched for a stored attach context, or NULL. */
++static const gchar *
++attach_set_blocker (MMBroadbandModemFm350gl *self)
++{
++    BearerCounts               counts = { 0, 0 };
++    MMModemState               state = MM_MODEM_STATE_UNKNOWN;
++    MMFm350glAttachSetDecision decision;
++
++    if (stopping (self))
++        return "modem is going away";
++    if (self->reattach_cancelled)
++        return "a context was activated meanwhile";
++    count_bearers (self, &counts);
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    decision = mm_fm350gl_attach_set_decide (0, 0, FALSE,
++                                             mm_base_modem_get_valid (MM_BASE_MODEM (self)) &&
++                                             state >= MM_MODEM_STATE_ENABLED,
++                                             counts.connected, counts.connecting);
++    return (decision == MM_FM350GL_ATTACH_SET_RUN) ? NULL : mm_fm350gl_attach_set_decision_get_string (decision);
++}
++
++static void
++attach_set_lock_ready (MMBaseModem             *modem,
++                       GAsyncResult            *res,
++                       MMBroadbandModemFm350gl *self)
++{
++    g_autoptr(GError)  error = NULL;
++    const gchar       *why;
++
++    self->reattach_operation_id = mm_base_modem_operation_lock_finish (modem, res, &error);
++    if (self->reattach_operation_id < 0) {
++        mm_obj_msg (self, "attach context written; not touching the radio: %s", error->message);
++        reattach_finish (self);
++        return;
++    }
++
++    why = attach_set_blocker (self);
++    if (why) {
++        mm_obj_msg (self, "attach context written; not cycling the radio: %s", why);
++        reattach_finish (self);
++        return;
++    }
++
++    self->reattach_at_in_flight = TRUE;
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CGATT?",
++                              ATTACH_CHECK_TIMEOUT_SECS,
++                              FALSE,
++                              (GAsyncReadyCallback) attach_check_ready,
++                              self);
++}
++
++static gboolean
++modem_3gpp_profile_manager_store_profile_finish (MMIfaceModem3gppProfileManager  *self,
++                                                 GAsyncResult                    *res,
++                                                 gint                            *out_profile_id,
++                                                 MMBearerApnType                 *out_apn_type,
++                                                 GError                         **error)
++{
++    StoredProfile *stored;
++
++    if (!g_task_propagate_boolean (G_TASK (res), error))
++        return FALSE;
++    stored = g_task_get_task_data (G_TASK (res));
++    if (out_profile_id)
++        *out_profile_id = stored->profile_id;
++    if (out_apn_type)
++        *out_apn_type = stored->apn_type;
++    return TRUE;
++}
++
++static void
++parent_store_profile_ready (MMIfaceModem3gppProfileManager *_self,
++                            GAsyncResult                   *res,
++                            GTask                          *task)
++{
++    MMBroadbandModemFm350gl    *self = MM_BROADBAND_MODEM_FM350GL (_self);
++    StoredProfile              *stored;
++    GError                     *error = NULL;
++    BearerCounts                counts = { 0, 0 };
++    MMModemState                state = MM_MODEM_STATE_UNKNOWN;
++    MMFm350glAttachSetDecision  decision;
++
++    stored = g_new0 (StoredProfile, 1);
++    g_task_set_task_data (task, stored, g_free);
++    if (!iface_modem_3gpp_profile_manager_parent->store_profile_finish (_self, res,
++                                                                        &stored->profile_id,
++                                                                        &stored->apn_type,
++                                                                        &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    if (stopping (self)) {
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++
++    count_bearers (self, &counts);
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    decision = mm_fm350gl_attach_set_decide (stored->profile_id,
++                                             mm_broadband_modem_get_initial_eps_bearer_cid (MM_BROADBAND_MODEM (self)),
++                                             self->reattach_pending,
++                                             mm_base_modem_get_valid (MM_BASE_MODEM (self)) &&
++                                             state >= MM_MODEM_STATE_ENABLED,
++                                             counts.connected,
++                                             counts.connecting);
++    if (decision != MM_FM350GL_ATTACH_SET_RUN) {
++        if (decision != MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT)
++            mm_obj_msg (self, "attach context #%d written; not checking the attach: %s",
++                        stored->profile_id, mm_fm350gl_attach_set_decision_get_string (decision));
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++
++    mm_obj_msg (self, "attach context #%d written; checking whether the module is attached", stored->profile_id);
++    self->reattach_pending = TRUE;
++    self->reattach_cancelled = FALSE;
++    g_assert (!self->attach_set_task);
++    self->attach_set_task = task;
++    mm_base_modem_operation_lock (MM_BASE_MODEM (self),
++                                  MM_BASE_MODEM_OPERATION_PRIORITY_DEFAULT,
++                                  "fm350gl attach context radio cycle",
++                                  (GAsyncReadyCallback) attach_set_lock_ready,
++                                  self);
++}
++
++static void
++modem_3gpp_profile_manager_store_profile (MMIfaceModem3gppProfileManager *self,
++                                          MM3gppProfile                  *requested,
++                                          const gchar                    *index_field,
++                                          GAsyncReadyCallback             callback,
++                                          gpointer                        user_data)
++{
++    iface_modem_3gpp_profile_manager_parent->store_profile (self,
++                                                            requested,
++                                                            index_field,
++                                                            (GAsyncReadyCallback) parent_store_profile_ready,
++                                                            g_task_new (self, NULL, callback, user_data));
++}
++
+ /*****************************************************************************/
+ 
+ MMBroadbandModemFm350gl *
+@@ -782,6 +1011,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
+     iface->create_bearer_finish = create_bearer_finish;
+ }
+ 
++static void
++iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface)
++{
++    iface_modem_3gpp_profile_manager_parent = g_type_interface_peek_parent (iface);
++
++    iface->store_profile = modem_3gpp_profile_manager_store_profile;
++    iface->store_profile_finish = modem_3gpp_profile_manager_store_profile_finish;
++}
++
+ static void
+ mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
+ {
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+index 4aaece3..96869c8 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
+@@ -39,6 +39,9 @@ struct _MMBroadbandModemFm350gl {
+     gboolean reattach_at_in_flight;
+     gboolean reattach_cancelled;
+     gboolean reattach_disposed;
++    /* The profile manager's store of the attach context that started the
++     * current cycle, if any; it completes when the cycle ends. */
++    GTask   *attach_set_task;
+ };
+ 
+ struct _MMBroadbandModemFm350glClass {
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+index dd330c6..e04013d 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+@@ -562,3 +562,75 @@ mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision)
+         g_assert_not_reached ();
+     }
+ }
++
++/*****************************************************************************/
++
++MMFm350glAttachSetDecision
++mm_fm350gl_attach_set_decide (gint     profile_id,
++                              gint     initial_eps_cid,
++                              gboolean in_progress,
++                              gboolean enabled,
++                              guint    connected_bearers,
++                              guint    connecting_bearers)
++{
++    if (initial_eps_cid < 0 || profile_id != initial_eps_cid)
++        return MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT;
++    if (!enabled)
++        return MM_FM350GL_ATTACH_SET_SKIP_NOT_ENABLED;
++    if (connected_bearers > 0 || connecting_bearers > 0)
++        return MM_FM350GL_ATTACH_SET_SKIP_BEARER_ACTIVE;
++    if (in_progress)
++        return MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS;
++    return MM_FM350GL_ATTACH_SET_RUN;
++}
++
++const gchar *
++mm_fm350gl_attach_set_decision_get_string (MMFm350glAttachSetDecision decision)
++{
++    switch (decision) {
++    case MM_FM350GL_ATTACH_SET_RUN:
++        return "run";
++    case MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT:
++        return "not the attach context";
++    case MM_FM350GL_ATTACH_SET_SKIP_NOT_ENABLED:
++        return "modem not enabled";
++    case MM_FM350GL_ATTACH_SET_SKIP_BEARER_ACTIVE:
++        return "a bearer is connected or connecting";
++    case MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS:
++        return "a radio cycle is already pending";
++    default:
++        g_assert_not_reached ();
++    }
++}
++
++gboolean
++mm_fm350gl_parse_cgatt_response (const gchar  *reply,
++                                 gboolean     *out_attached,
++                                 GError      **error)
++{
++    const gchar *p;
++    gchar       *end = NULL;
++    guint64      state;
++
++    p = reply ? strstr (reply, "+CGATT:") : NULL;
++    if (!p) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no +CGATT: in the reply");
++        return FALSE;
++    }
++    p += strlen ("+CGATT:");
++    while (*p == ' ')
++        p++;
++    if (!g_ascii_isdigit (*p)) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no +CGATT state in the reply");
++        return FALSE;
++    }
++    state = g_ascii_strtoull (p, &end, 10);
++    while (end && (*end == ' ' || *end == '\r' || *end == '\n'))
++        end++;
++    if (state > 1 || (end && *end != '\0' && !g_str_has_prefix (end, "OK"))) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "unexpected +CGATT state in the reply");
++        return FALSE;
++    }
++    *out_attached = (state == 1);
++    return TRUE;
++}
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+index 99e3d15..f24891d 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+@@ -86,4 +86,38 @@ MMFm350glReattachDecision mm_fm350gl_reattach_decide (guint    cid,
+                                                       guint    connected_bearers);
+ const gchar              *mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision);
+ 
++/* Re-attach after the attach context is written while the module is
++ * detached.
++ *
++ * A wrong APN in the attach context leaves the FM350 detached (+CGATT: 0,
++ * searching) for good: the module only reads the attach context again when
++ * its radio comes back on. Writing the right APN there through the profile
++ * manager therefore needs a radio off/on afterwards; without it the module
++ * keeps searching with the old one. */
++typedef enum {
++    MM_FM350GL_ATTACH_SET_RUN,
++    MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT,
++    MM_FM350GL_ATTACH_SET_SKIP_NOT_ENABLED,
++    MM_FM350GL_ATTACH_SET_SKIP_BEARER_ACTIVE,
++    MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS,
++} MMFm350glAttachSetDecision;
++
++/* profile_id: the context just stored. initial_eps_cid: the modem's attach
++ * context, or < 0 if unknown. enabled: the modem is valid and at least
++ * enabled. connected_bearers, connecting_bearers: bearers of this modem in
++ * those states; a connection attempt stores its own context too and must
++ * never be cycled from under it. */
++MMFm350glAttachSetDecision mm_fm350gl_attach_set_decide (gint     profile_id,
++                                                         gint     initial_eps_cid,
++                                                         gboolean in_progress,
++                                                         gboolean enabled,
++                                                         guint    connected_bearers,
++                                                         guint    connecting_bearers);
++const gchar               *mm_fm350gl_attach_set_decision_get_string (MMFm350glAttachSetDecision decision);
++
++/* Reads the <state> of a +CGATT? reply: TRUE when attached. */
++gboolean                   mm_fm350gl_parse_cgatt_response (const gchar  *reply,
++                                                            gboolean     *out_attached,
++                                                            GError      **error);
++
+ #endif /* MM_MODEM_HELPERS_FM350GL_H */
+diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+index 5c87663..524fc63 100644
+--- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+@@ -484,6 +484,79 @@ test_reattach_decision_strings (void)
+         g_assert_nonnull (mm_fm350gl_reattach_decision_get_string (d));
+ }
+ 
++/*****************************************************************************/
++/* Re-attach after the attach context is written while detached */
++
++static void
++test_attach_set_runs_on_the_attach_context (void)
++{
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, 0, FALSE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_RUN);
++    /* Another numbering of the attach context. */
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (1, 1, FALSE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_RUN);
++}
++
++static void
++test_attach_set_only_on_the_attach_context (void)
++{
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (1, 0, FALSE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT);
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, -1, FALSE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT);
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (-1, -1, FALSE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT);
++}
++
++static void
++test_attach_set_never_under_a_bearer (void)
++{
++    /* A connection attempt stores the context itself: never cycle from under it. */
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, 0, FALSE, TRUE, 0, 1), ==, MM_FM350GL_ATTACH_SET_SKIP_BEARER_ACTIVE);
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, 0, FALSE, TRUE, 1, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_BEARER_ACTIVE);
++}
++
++static void
++test_attach_set_enabled_and_one_at_a_time (void)
++{
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, 0, FALSE, FALSE, 0, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_NOT_ENABLED);
++    g_assert_cmpint (mm_fm350gl_attach_set_decide (0, 0, TRUE, TRUE, 0, 0), ==, MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS);
++}
++
++static void
++test_attach_set_decision_strings (void)
++{
++    guint i;
++
++    for (i = MM_FM350GL_ATTACH_SET_RUN; i <= MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS; i++)
++        g_assert_nonnull (mm_fm350gl_attach_set_decision_get_string ((MMFm350glAttachSetDecision) i));
++}
++
++static void
++test_cgatt_response (void)
++{
++    gboolean          attached = TRUE;
++    g_autoptr(GError) error = NULL;
++
++    g_assert_true (mm_fm350gl_parse_cgatt_response ("+CGATT: 0", &attached, &error));
++    g_assert_no_error (error);
++    g_assert_false (attached);
++    g_assert_true (mm_fm350gl_parse_cgatt_response ("+CGATT: 1", &attached, &error));
++    g_assert_true (attached);
++    g_assert_true (mm_fm350gl_parse_cgatt_response ("\r\n+CGATT:0\r\n", &attached, &error));
++    g_assert_false (attached);
++}
++
++static void
++test_cgatt_response_invalid (void)
++{
++    const gchar *bad[] = { NULL, "", "OK", "+CGATT:", "+CGATT: x", "+CGATT: 2", "+CGATT: 1,0", "+CGATT: 10" };
++    guint        i;
++
++    for (i = 0; i < G_N_ELEMENTS (bad); i++) {
++        gboolean          attached = FALSE;
++        g_autoptr(GError) error = NULL;
++
++        g_assert_false (mm_fm350gl_parse_cgatt_response (bad[i], &attached, &error));
++        g_assert_nonnull (error);
++    }
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -517,5 +590,13 @@ main (int argc, char **argv)
+     g_test_add_func ("/MM/fm350gl/reattach/cooldown-and-cap", test_reattach_cooldown_and_cap);
+     g_test_add_func ("/MM/fm350gl/reattach/decision-strings", test_reattach_decision_strings);
+ 
++    g_test_add_func ("/MM/fm350gl/attach-set/runs-on-attach-context", test_attach_set_runs_on_the_attach_context);
++    g_test_add_func ("/MM/fm350gl/attach-set/only-attach-context", test_attach_set_only_on_the_attach_context);
++    g_test_add_func ("/MM/fm350gl/attach-set/never-under-a-bearer", test_attach_set_never_under_a_bearer);
++    g_test_add_func ("/MM/fm350gl/attach-set/enabled-and-one-at-a-time", test_attach_set_enabled_and_one_at_a_time);
++    g_test_add_func ("/MM/fm350gl/attach-set/decision-strings", test_attach_set_decision_strings);
++    g_test_add_func ("/MM/fm350gl/attach-set/cgatt", test_cgatt_response);
++    g_test_add_func ("/MM/fm350gl/attach-set/cgatt-invalid", test_cgatt_response_invalid);
++
+     return g_test_run ();
+ }

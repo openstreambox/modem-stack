@@ -298,6 +298,50 @@ that the cycle is `+CFUN=4`/`+CFUN=1`, never a module restart.
 Not measured yet: a build with this patch on hardware; firmware `29.18.01`; refusals on US
 networks with a correct APN, where 5847 has also been seen.
 
+### 2.6 Follow-up: a wrong APN in the attach context leaves the module detached (2026-12-18)
+
+A connection attempt writes its APN into cid 0, the attach context. With a mistyped APN
+the module detaches, and on the next attach it keeps searching (`+CGATT: 0`, `+CEREG` 2)
+for as long as cid 0 holds that APN. ModemManager can still report it registered. Bench
+rows on one unit (firmware `81600.0000.00.29.22.19`, patches `0001`–`0005`):
+
+- Fixing the APN in the connection profile alone doesn't recover it. The next connection
+  attempt on a modem that isn't registered stops at the registration step: `+COPS=0`, with
+  a 120 s timeout, holds the AT port, and the module then answered nothing for about 40 s
+  more, so ModemManager dropped the modem after ten timeouts. The attempt never reaches
+  `+CGACT`, so there is no CME 5847 and section 2.5's cycle never runs.
+- A disable/enable doesn't help: the disable queues behind that `+COPS=0`, and the plugin
+  has no radio-off step (section 2.5). A module restart rebuilds cid 0 from the module's own
+  APN; that is the host application's fallback, not ModemManager's.
+- In the same detached state with no attempt pending, the module answered `+CIND?` and
+  `+CSQ` every 30 s: the AT port is free, so the profile manager can write cid 0.
+
+So the plugin cycles the radio when the profile manager writes the attach context while
+the module is detached:
+
+- The trigger is the profile manager's store of the attach context (for example `mmcli
+  --3gpp-profile-manager-set="profile-id=0,apn=…,ip-type=ipv4"`), on an enabled modem with
+  no bearer connected or connecting. A connection attempt stores its own context while its
+  bearer is connecting, so that path is unchanged. A store that finds the profile already
+  identical isn't made, and then nothing happens; the host application falls back to a
+  module restart.
+- Under the operation lock, `+CGATT?` decides: attached, nothing happens; detached or
+  unreadable, the radio cycles as in section 2.5 (`+CFUN=4`, `+CFUN=1`, `+CFUN?` must read
+  1). The module's reading decides and not ModemManager's registration state, which can be
+  stale here. With 3 s for `+CGATT?` the lock is held for at most 30 s.
+- The store completes when the cycle has ended, so the caller knows the radio has been
+  cycled when its request returns. It succeeds whatever the radio did; the caller waits
+  for registration and falls back to a module restart.
+- A cycle already pending (this one or section 2.5's) isn't doubled, and this one doesn't
+  count towards section 2.5's cap.
+
+Tests in `src/plugins/fm350gl/tests/` cover the decision (attach context only, enabled
+only, never under a connected or connecting bearer, one at a time) and the `+CGATT?`
+reading. `test-fm350-patch-contract.sh` guards the series order, the `+CGATT?` check, the
+lock, the bearer guard and that the cycle is never a module restart.
+
+Not measured yet: a build with this patch on hardware.
+
 ---
 
 ## 3. Upstream 1.24 does not cover this device (POLICY §1.1 — "why a rebuild cannot")
