@@ -17,11 +17,13 @@ Description: Cycle the radio after the attach context is written while detached
  modem with no bearer connected or connecting, the plugin takes the
  modem's operation lock and reads +CGATT?. Attached: the store succeeds.
  Read as detached (+CGATT: 0): the bearers are counted again, the radio
- cycles once (+CFUN=4, one +CFUN=1, +CFUN? must read 1), and +CGATT? is
- polled every 2 s for up to 12 s. No answer, or an answer that can't be
- read: the radio is left alone. +CGATT? decides and not the registration
- state ModemManager last saw, which can still read registered after the
- module lost its attach. The lock is held for at most 35 s.
+ cycles once (+CFUN=4, +CFUN=1, +CFUN? must read 1), and +CGATT? is
+ polled every 2 s for up to 12 s. A radio not back on gets a second
+ +CFUN=1 while it fits in the time, and a shorter wait after it. No
+ answer, or an answer that can't be read: the radio is left alone.
+ +CGATT? decides and not the registration state ModemManager last saw,
+ which can still read registered after the module lost its attach. The
+ lock is held for at most 35 s.
  .
  The context is stored in every case, but the store succeeds only when the
  module was read as attached, before or after the cycle. Otherwise it fails
@@ -31,9 +33,11 @@ Description: Cycle the radio after the attach context is written while detached
  checked: " (the lock was not taken, a bearer started, the modem went
  away), so a caller can tell a silent module from a refused write.
  .
- A connection attempt stores its own context while its bearer is
- connecting, and a store of an identical context is skipped by the core
- before the plugin sees it: both succeed unchecked, as before.
+ A store while a radio cycle is already pending fails as not checked:
+ that cycle decides the attach. A connection attempt stores its own
+ context while its bearer is connecting, and a store of an identical
+ context is skipped by the core before the plugin sees it: both succeed
+ unchecked, as before.
  .
  Not offered upstream yet.
 Author: Paul Golmann <mail@pje-web.de>
@@ -42,15 +46,15 @@ Last-Update: 2026-12-18
 
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.6.
 ---
- .../fm350gl/mm-broadband-modem-fm350gl.c      | 406 +++++++++++++++++-
- .../fm350gl/mm-broadband-modem-fm350gl.h      |   8 +
- .../fm350gl/mm-modem-helpers-fm350gl.c        |  82 ++++
- .../fm350gl/mm-modem-helpers-fm350gl.h        |  50 +++
- .../tests/test-modem-helpers-fm350gl.c        |  93 ++++
- 5 files changed, 634 insertions(+), 5 deletions(-)
+ .../fm350gl/mm-broadband-modem-fm350gl.c     | 419 ++++++++++++++++-
+ .../fm350gl/mm-broadband-modem-fm350gl.h     |   9 +
+ .../fm350gl/mm-modem-helpers-fm350gl.c       |  82 ++++
+ .../fm350gl/mm-modem-helpers-fm350gl.h       |  50 ++
+ .../tests/test-modem-helpers-fm350gl.c       |  93 ++++
+ 5 files changed, 649 insertions(+), 4 deletions(-)
 
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index 689ba42..60bb89d 100644
+index 689ba42..1c10b3c 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -17,16 +17,20 @@
@@ -76,7 +80,7 @@ index 689ba42..60bb89d 100644
  
  static void
  enabling_modem_init (MMBroadbandModem   *self,
-@@ -324,7 +328,19 @@ create_bearer (MMIfaceModem        *self,
+@@ -324,7 +328,21 @@ create_bearer (MMIfaceModem        *self,
  #define RADIO_ON_RETRY_SECS       2
  #define CFUN_TIMEOUT_SECS         5
  
@@ -87,16 +91,18 @@ index 689ba42..60bb89d 100644
 +#define ATTACH_ERROR_NO_ANSWER    "fm350gl attach check: no answer: "
 +#define ATTACH_ERROR_DETACHED     "fm350gl attach check: detached: "
 +#define ATTACH_ERROR_NOT_CHECKED  "fm350gl attach check: not checked: "
-+/* A cycle started by a store of the attach context tries +CFUN=1 once: a
-+ * radio that stays off is the caller's to recover, by a module restart. */
-+#define ATTACH_RADIO_ON_TRIES     1
++/* A cycle started by a store of the attach context tries +CFUN=1 as often
++ * as after CME 5847, but a second try runs only while it still ends inside
++ * the check's time (ATTACH_CYCLE_SECS below). A radio that stays off is
++ * then the caller's to recover, by a module restart. */
++#define ATTACH_RADIO_ON_RETRY_US  ((gint64) (RADIO_ON_RETRY_SECS + 2 * CFUN_TIMEOUT_SECS) * G_USEC_PER_SEC)
 +
  static void     radio_on          (MMBroadbandModemFm350gl *self);
 +static void     attach_wait_start (MMBroadbandModemFm350gl *self);
  static gboolean radio_on_retry_cb (MMBroadbandModemFm350gl *self);
  static gboolean reattach_cb       (MMBroadbandModemFm350gl *self);
  
-@@ -418,12 +434,49 @@ unlock (MMBroadbandModemFm350gl *self)
+@@ -418,12 +436,49 @@ unlock (MMBroadbandModemFm350gl *self)
      }
  }
  
@@ -146,12 +152,9 @@ index 689ba42..60bb89d 100644
  }
  
  /* The radio may be off: publish what was observed, so that the next enable
-@@ -447,14 +500,18 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
-                  MMModemPowerState        observed,
+@@ -448,11 +503,14 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
                   const gchar             *reason)
  {
-+    guint tries;
-+
      if (stopping (self)) {
 +        attach_set_fail (self, ATTACH_ERROR_NOT_CHECKED, "modem is going away");
          reattach_finish (self);
@@ -159,15 +162,13 @@ index 689ba42..60bb89d 100644
      }
  
 -    if (self->reattach_radio_on_tries < RADIO_ON_TRIES) {
-+    tries = self->attach_set_task ? ATTACH_RADIO_ON_TRIES : RADIO_ON_TRIES;
-+    if (self->reattach_radio_on_tries < tries) {
++    if (self->reattach_radio_on_tries < RADIO_ON_TRIES &&
++        (!self->attach_set_task ||
++         g_get_monotonic_time () + ATTACH_RADIO_ON_RETRY_US <= self->attach_set_cycle_until_us)) {
          mm_obj_warn (self, "radio not back on (try %u of %u), retrying in %us: %s",
--                     self->reattach_radio_on_tries, RADIO_ON_TRIES, RADIO_ON_RETRY_SECS, reason);
-+                     self->reattach_radio_on_tries, tries, RADIO_ON_RETRY_SECS, reason);
+                      self->reattach_radio_on_tries, RADIO_ON_TRIES, RADIO_ON_RETRY_SECS, reason);
          schedule (self, RADIO_ON_RETRY_SECS, (GSourceFunc) radio_on_retry_cb);
-         return;
-     }
-@@ -463,6 +520,7 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
+@@ -463,6 +521,7 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
                   "a disable and enable, or a module restart, turns it on",
                   self->reattach_radio_on_tries, reason, mm_modem_power_state_get_string (observed));
      publish_power_state (self, observed);
@@ -175,7 +176,7 @@ index 689ba42..60bb89d 100644
      reattach_finish (self);
  }
  
-@@ -480,6 +538,10 @@ cfun_check_ready (MMBaseModem             *modem,
+@@ -480,6 +539,10 @@ cfun_check_ready (MMBaseModem             *modem,
      if (response && mm_3gpp_parse_cfun_query_response (response, &state, &error) && state == 1) {
          mm_obj_msg (self, "radio back on; the module attaches again with the attach context as now defined");
          publish_power_state (self, MM_MODEM_POWER_STATE_ON);
@@ -186,7 +187,7 @@ index 689ba42..60bb89d 100644
          reattach_finish (self);
          return;
      }
-@@ -510,6 +572,7 @@ power_on_ready (MMBaseModem             *modem,
+@@ -510,6 +573,7 @@ power_on_ready (MMBaseModem             *modem,
          return;
      }
      if (stopping (self)) {
@@ -194,7 +195,7 @@ index 689ba42..60bb89d 100644
          reattach_finish (self);
          return;
      }
-@@ -527,6 +590,7 @@ static void
+@@ -527,6 +591,7 @@ static void
  radio_on (MMBroadbandModemFm350gl *self)
  {
      if (stopping (self)) {
@@ -202,7 +203,7 @@ index 689ba42..60bb89d 100644
          reattach_finish (self);
          return;
      }
-@@ -559,6 +623,7 @@ radio_off_ready (MMBaseModem             *modem,
+@@ -559,6 +624,7 @@ radio_off_ready (MMBaseModem             *modem,
      self->reattach_at_in_flight = FALSE;
      if (!mm_base_modem_at_command_finish (modem, res, &error)) {
          if (stopping (self)) {
@@ -210,7 +211,7 @@ index 689ba42..60bb89d 100644
              reattach_finish (self);
              return;
          }
-@@ -613,7 +678,7 @@ operation_lock_ready (MMBaseModem             *modem,
+@@ -613,7 +679,7 @@ operation_lock_ready (MMBaseModem             *modem,
      self->reattach_operation_id = mm_base_modem_operation_lock_finish (modem, res, &error);
      if (self->reattach_operation_id < 0) {
          mm_obj_msg (self, "not touching the radio: %s", error->message);
@@ -219,7 +220,7 @@ index 689ba42..60bb89d 100644
          return;
      }
  
-@@ -743,6 +808,326 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
+@@ -743,6 +809,340 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
      self->reattach_exhausted_logged = FALSE;
  }
  
@@ -244,11 +245,14 @@ index 689ba42..60bb89d 100644
 + *   the radio; an attached module, a reply that can't be read and no reply
 + *   at all leave the radio alone. Connection attempts don't take the
 + *   operation lock, so the bearers are counted again right before +CFUN=4.
-+ * - After the cycle (one +CFUN=1 try here) +CGATT? is read every
-+ *   ATTACH_POLL_SECS until the module is attached, for up to
-+ *   ATTACH_WAIT_SECS. The lock is held for at most ATTACH_CHECK_TIMEOUT_SECS
-+ *   (the check) + 3 x CFUN_TIMEOUT_SECS (off, on, read back) +
-+ *   ATTACH_WAIT_SECS + ATTACH_POLL_SECS + ATTACH_CHECK_TIMEOUT_SECS (the
++ * - After the cycle +CGATT? is read every ATTACH_POLL_SECS until the module
++ *   is attached, for up to ATTACH_WAIT_SECS. The check, the cycle and that
++ *   wait end ATTACH_CYCLE_SECS after the lock is taken at the latest: the
++ *   check (ATTACH_CHECK_TIMEOUT_SECS) and one cycle (3 x CFUN_TIMEOUT_SECS:
++ *   off, on, read back) leave the full wait. A radio that is not back on
++ *   gets a second +CFUN=1 and read back only while they end by then, and
++ *   the wait after it is shortened to fit. The lock is held for at most
++ *   ATTACH_CYCLE_SECS + ATTACH_POLL_SECS + ATTACH_CHECK_TIMEOUT_SECS (the
 + *   last poll) = 35 s; the caller's timeout has to cover that plus the
 + *   profile manager's own commands.
 + * - The store completes once the check has ended. The context is stored
@@ -258,12 +262,14 @@ index 689ba42..60bb89d 100644
 + *   knows whether the module did not answer, is still detached (or its
 + *   radio is off), or whether nothing was checked.
 + * - A cycle that is already pending, for this or for CME 5847, is not
-+ *   doubled (that store succeeds unchecked, as a connection attempt's
-+ *   does); it does not count towards the CME 5847 cycles either. */
++ *   doubled: that store fails as not checked (the module reads the context
++ *   as now written when the pending cycle turns its radio back on). It
++ *   does not count towards the CME 5847 cycles either. */
 +
 +#define ATTACH_CHECK_TIMEOUT_SECS 3
 +#define ATTACH_WAIT_SECS          12
 +#define ATTACH_POLL_SECS          2
++#define ATTACH_CYCLE_SECS         (ATTACH_CHECK_TIMEOUT_SECS + 3 * CFUN_TIMEOUT_SECS + ATTACH_WAIT_SECS)
 +
 +typedef struct {
 +    gint            profile_id;
@@ -300,7 +306,7 @@ index 689ba42..60bb89d 100644
 +        schedule (self, ATTACH_POLL_SECS, (GSourceFunc) attach_poll_cb);
 +        return;
 +    }
-+    mm_obj_warn (self, "not attached %us after the radio cycle", ATTACH_WAIT_SECS);
++    mm_obj_warn (self, "not attached after the radio cycle");
 +    attach_set_fail (self, ATTACH_ERROR_DETACHED, "not attached after the radio cycle");
 +    reattach_finish (self);
 +}
@@ -328,7 +334,8 @@ index 689ba42..60bb89d 100644
 +static void
 +attach_wait_start (MMBroadbandModemFm350gl *self)
 +{
-+    self->attach_set_wait_until_us = g_get_monotonic_time () + (gint64) ATTACH_WAIT_SECS * G_USEC_PER_SEC;
++    self->attach_set_wait_until_us = MIN (g_get_monotonic_time () + (gint64) ATTACH_WAIT_SECS * G_USEC_PER_SEC,
++                                          self->attach_set_cycle_until_us);
 +    schedule (self, ATTACH_POLL_SECS, (GSourceFunc) attach_poll_cb);
 +}
 +
@@ -431,6 +438,7 @@ index 689ba42..60bb89d 100644
 +        reattach_finish (self);
 +        return;
 +    }
++    self->attach_set_cycle_until_us = g_get_monotonic_time () + (gint64) ATTACH_CYCLE_SECS * G_USEC_PER_SEC;
 +
 +    why = attach_set_blocker (self);
 +    if (why) {
@@ -510,7 +518,14 @@ index 689ba42..60bb89d 100644
 +        if (decision != MM_FM350GL_ATTACH_SET_SKIP_NOT_ATTACH_CONTEXT)
 +            mm_obj_msg (self, "attach context #%d written; not checking the attach: %s",
 +                        stored->profile_id, mm_fm350gl_attach_set_decision_get_string (decision));
-+        g_task_return_boolean (task, TRUE);
++        /* A pending cycle decides the attach, not this store: it fails as
++         * not checked, so its caller does not take it as attached. */
++        if (decision == MM_FM350GL_ATTACH_SET_SKIP_IN_PROGRESS)
++            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "%s%s",
++                                     ATTACH_ERROR_NOT_CHECKED,
++                                     mm_fm350gl_attach_set_decision_get_string (decision));
++        else
++            g_task_return_boolean (task, TRUE);
 +        g_object_unref (task);
 +        return;
 +    }
@@ -546,7 +561,7 @@ index 689ba42..60bb89d 100644
  /*****************************************************************************/
  
  MMBroadbandModemFm350gl *
-@@ -782,6 +1167,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -782,6 +1182,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
      iface->create_bearer_finish = create_bearer_finish;
  }
  
@@ -562,7 +577,7 @@ index 689ba42..60bb89d 100644
  static void
  mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
  {
-@@ -803,6 +1197,8 @@ dispose (GObject *object)
+@@ -803,6 +1212,8 @@ dispose (GObject *object)
      }
      if (!self->reattach_at_in_flight && self->reattach_operation_id >= 0)
          reattach_finish (self);
@@ -572,10 +587,10 @@ index 689ba42..60bb89d 100644
      G_OBJECT_CLASS (mm_broadband_modem_fm350gl_parent_class)->dispose (object);
  }
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
-index 4aaece3..e269bf6 100644
+index 4aaece3..f293084 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.h
-@@ -39,6 +39,14 @@ struct _MMBroadbandModemFm350gl {
+@@ -39,6 +39,15 @@ struct _MMBroadbandModemFm350gl {
      gboolean reattach_at_in_flight;
      gboolean reattach_cancelled;
      gboolean reattach_disposed;
@@ -587,6 +602,7 @@ index 4aaece3..e269bf6 100644
 +    gboolean attach_set_attached;
 +    GError  *attach_set_error;
 +    gint64   attach_set_wait_until_us;
++    gint64   attach_set_cycle_until_us;
  };
  
  struct _MMBroadbandModemFm350glClass {
