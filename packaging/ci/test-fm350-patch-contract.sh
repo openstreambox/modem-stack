@@ -129,7 +129,20 @@ grep -Fq '+    if (connected_bearers > 0 || connecting_bearers > 0)' "$ATTACH_SE
 if grep -Eq '^\+.*"\+CFUN=(15|1,1)"' "$ATTACH_SET_PATCH"; then
 	fail 'FM350 attach-context cycle restarts the module instead of cycling the radio'
 fi
-for t in test_attach_set_never_under_a_bearer test_attach_set_only_on_the_attach_context test_cgatt_response_invalid; do
+# Only a reply read as detached cycles the radio; no answer or an unreadable one leaves it alone.
+grep -Fq '+        return attached ? MM_FM350GL_ATTACH_CHECK_ATTACHED : MM_FM350GL_ATTACH_CHECK_CYCLE;' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle no longer cycles only on a +CGATT? reply read as detached'
+grep -Fq '+    return timed_out ? MM_FM350GL_ATTACH_CHECK_NO_ANSWER : MM_FM350GL_ATTACH_CHECK_UNREADABLE;' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle may cycle the radio on no answer or an unreadable one'
+# Connection attempts don't take the operation lock: the bearers are counted again right before +CFUN=4.
+awk '/^\+attach_check_ready \(/ { f = 1 } f && /attach_set_blocker \(self\)/ { b = 1 } f && b && /"\+CFUN=4"/ { ok = 1; exit } END { exit !ok }' "$ATTACH_SET_PATCH" ||
+	fail 'FM350 attach-context cycle no longer rechecks the bearers right before +CFUN=4'
+# The caller tells a silent module from a detached one from a refused write by these tags.
+for tag in 'fm350gl attach check: no answer: ' 'fm350gl attach check: detached: ' 'fm350gl attach check: not checked: '; do
+	grep -Fq "\"$tag\"" "$ATTACH_SET_PATCH" || fail "FM350 attach-context store lost its error tag '$tag'"
+done
+for t in test_attach_set_never_under_a_bearer test_attach_set_only_on_the_attach_context test_cgatt_response_invalid \
+	test_attach_check_cycles_only_when_read_detached; do
 	grep -Fq "$t);" "$ATTACH_SET_PATCH" || fail "attach-context patch lost its test $t"
 done
 

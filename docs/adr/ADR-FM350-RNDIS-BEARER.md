@@ -322,23 +322,32 @@ the module is detached:
 - The trigger is the profile manager's store of the attach context (for example `mmcli
   --3gpp-profile-manager-set="profile-id=0,apn=…,ip-type=ipv4"`), on an enabled modem with
   no bearer connected or connecting. A connection attempt stores its own context while its
-  bearer is connecting, so that path is unchanged. A store that finds the profile already
-  identical isn't made, and then nothing happens; the host application falls back to a
-  module restart.
-- Under the operation lock, `+CGATT?` decides: attached, nothing happens; detached or
-  unreadable, the radio cycles as in section 2.5 (`+CFUN=4`, `+CFUN=1`, `+CFUN?` must read
-  1). The module's reading decides and not ModemManager's registration state, which can be
-  stale here. With 3 s for `+CGATT?` the lock is held for at most 30 s.
-- The store completes when the cycle has ended, so the caller knows the radio has been
-  cycled when its request returns. It succeeds whatever the radio did; the caller waits
-  for registration and falls back to a module restart.
+  bearer is connecting, so that path is unchanged and its store succeeds unchecked. A store
+  that finds the profile already identical is skipped by the core before the plugin sees
+  it, and also succeeds unchecked; the host application compares the attach context itself
+  and falls back to a module restart.
+- Under the operation lock, `+CGATT?` decides, not ModemManager's registration state, which
+  can be stale here. Attached: the store succeeds. Read as detached (`+CGATT: 0`): the
+  bearers are counted again, since connection attempts don't take the operation lock, and
+  the radio cycles once (`+CFUN=4`, one `+CFUN=1`, `+CFUN?` must read 1); then `+CGATT?`
+  is polled every 2 s for up to 12 s. No answer or an answer that can't be read: the
+  radio is left alone. The lock is held for at most 35 s (3 s check, three 5 s `CFUN`
+  steps, 12 s wait, one 2 s interval and one 3 s poll).
+- The context is stored in every case. The store succeeds only when the module was read as
+  attached, before or after the cycle, so a success is fresh evidence of the attach.
+  Otherwise it fails, and the error message starts with a stable tag: `fm350gl attach
+  check: no answer: ` (the module is silent), `fm350gl attach check: detached: ` (still
+  detached after the cycle, or the radio did not come back on) or `fm350gl attach check:
+  not checked: ` (the lock wasn't taken, a bearer started, the modem went away). The host
+  application restarts the module on the first two and leaves it alone on the third.
 - A cycle already pending (this one or section 2.5's) isn't doubled, and this one doesn't
   count towards section 2.5's cap.
 
 Tests in `src/plugins/fm350gl/tests/` cover the decision (attach context only, enabled
-only, never under a connected or connecting bearer, one at a time) and the `+CGATT?`
-reading. `test-fm350-patch-contract.sh` guards the series order, the `+CGATT?` check, the
-lock, the bearer guard and that the cycle is never a module restart.
+only, never under a connected or connecting bearer, one at a time), the `+CGATT?` reading
+and that only a reply read as detached cycles the radio. `test-fm350-patch-contract.sh`
+guards the series order, the `+CGATT?` check, the lock, the bearer guard and its recheck
+right before `+CFUN=4`, the three error tags and that the cycle is never a module restart.
 
 Not measured yet: a build with this patch on hardware.
 
