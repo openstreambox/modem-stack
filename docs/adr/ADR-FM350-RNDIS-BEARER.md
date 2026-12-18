@@ -322,17 +322,20 @@ the module is detached:
 - The trigger is the profile manager's store of the attach context (for example `mmcli
   --3gpp-profile-manager-set="profile-id=0,apn=…,ip-type=ipv4"`), on an enabled modem with
   no bearer connected or connecting. A connection attempt stores its own context while its
-  bearer is connecting, so that path is unchanged and its store succeeds unchecked. A store
-  that finds the profile already identical is skipped by the core before the plugin sees
-  it, and also succeeds unchecked; the host application compares the attach context itself
-  and falls back to a module restart.
+  bearer is connecting, so that path is unchanged and its store succeeds unchecked. A set
+  that finds the profile already holding the requested values stores nothing; the patch
+  adds an optional `reuse_profile` hook to the profile manager interface that runs in place
+  of that store, and the plugin runs the same check there. Saving the right APN again on a
+  detached module therefore also cycles the radio.
 - Under the operation lock, `+CGATT?` decides, not ModemManager's registration state, which
   can be stale here. Attached: the store succeeds. Read as detached (`+CGATT: 0`): the
   bearers are counted again, since connection attempts don't take the operation lock, and
   the radio cycles once (`+CFUN=4`, one `+CFUN=1`, `+CFUN?` must read 1); then `+CGATT?`
   is polled every 2 s for up to 12 s. No answer or an answer that can't be read: the
-  radio is left alone. The lock is held for at most 35 s (3 s check, three 5 s `CFUN`
-  steps, 12 s wait, one 2 s interval and one 3 s poll).
+  radio is left alone. Each step (the radio cycle, a second `+CFUN=1`, each poll with its
+  interval) is sent only if it ends within 30 s of taking the lock (3 s check, three 5 s
+  `CFUN` steps, 12 s wait), so a late callback shortens the wait instead of stretching the
+  lock. A radio that was turned off is always turned on again.
 - The context is stored in every case. The store succeeds only when the module was read as
   attached, before or after the cycle, so a success is fresh evidence of the attach.
   Otherwise it fails, and the error message starts with a stable tag: `fm350gl attach
