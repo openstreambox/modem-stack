@@ -23,9 +23,13 @@ Description: Cycle the radio after the attach context is written while detached
  answer, or an answer that can't be read: the radio is left alone.
  +CGATT? decides and not the registration state ModemManager last saw,
  which can still read registered after the module lost its attach. Each
- step is sent only if it ends within 30 s of taking the lock, so the lock
- is held for about 30 s; a radio that was turned off is always turned on
- again.
+ step is sent only if it ends within 30 s of taking the lock, checked when
+ the step is sent rather than when its timer was set, so a late callback
+ shortens the wait. A radio that was turned off is always turned on again:
+ a +CFUN=1 already scheduled goes out even when its timer fires late, so
+ the lock is held for at most 30 s plus callback delay plus that one 5 s
+ +CFUN=1. With no time left to read the radio back, the power state is
+ set to unknown and the store fails as detached.
  .
  The context is stored in every case, but the store succeeds only when the
  module was read as attached, before or after the cycle. Otherwise it fails
@@ -52,14 +56,14 @@ Last-Update: 2026-12-19
 
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.6.
 ---
- ...-iface-modem-3gpp-profile-manager.c |  43 ++
+ ...-iface-modem-3gpp-profile-manager.c |  43 +
  ...-iface-modem-3gpp-profile-manager.h |  11 +
- .../mm-broadband-modem-fm350gl.c       | 493 ++++++++++++-
+ .../mm-broadband-modem-fm350gl.c       | 542 ++++++++++++-
  .../mm-broadband-modem-fm350gl.h       |   9 +
- .../fm350gl/mm-modem-helpers-fm350gl.c |  90 +++
- .../fm350gl/mm-modem-helpers-fm350gl.h |  56 ++
- .../tests/test-modem-helpers-fm350gl.c | 112 +++
- 7 files changed, 810 insertions(+), 4 deletions(-)
+ .../fm350gl/mm-modem-helpers-fm350gl.c | 149 ++++
+ .../fm350gl/mm-modem-helpers-fm350gl.h | 100 +++
+ .../tests/test-modem-helpers-fm350gl.c | 202 +++++
+ 7 files changed, 1052 insertions(+), 4 deletions(-)
 
 diff --git a/src/mm-iface-modem-3gpp-profile-manager.c b/src/mm-iface-modem-3gpp-profile-manager.c
 index d76202b..a8734cc 100644
@@ -145,7 +149,7 @@ index 7dfdc81..9f98ffd 100644
  
  /* Initialize profile manager interface (async) */
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index 689ba42..5bb6628 100644
+index 689ba42..cc94f35 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -17,16 +17,20 @@
@@ -171,7 +175,7 @@ index 689ba42..5bb6628 100644
  
  static void
  enabling_modem_init (MMBroadbandModem   *self,
-@@ -324,7 +328,21 @@ create_bearer (MMIfaceModem        *self,
+@@ -324,7 +328,24 @@ create_bearer (MMIfaceModem        *self,
  #define RADIO_ON_RETRY_SECS       2
  #define CFUN_TIMEOUT_SECS         5
  
@@ -183,17 +187,20 @@ index 689ba42..5bb6628 100644
 +#define ATTACH_ERROR_DETACHED     "fm350gl attach check: detached: "
 +#define ATTACH_ERROR_NOT_CHECKED  "fm350gl attach check: not checked: "
 +/* A cycle started by a store of the attach context tries +CFUN=1 as often
-+ * as after CME 5847, but a second try runs only while it still ends inside
-+ * the check's time (ATTACH_CYCLE_SECS below). A radio that stays off is
-+ * then the caller's to recover, by a module restart. */
-+#define ATTACH_RADIO_ON_RETRY_US  ((gint64) (RADIO_ON_RETRY_SECS + 2 * CFUN_TIMEOUT_SECS) * G_USEC_PER_SEC)
++ * as after CME 5847, but mm_fm350gl_attach_next() plans a second try only
++ * while it still ends inside the check's time (ATTACH_CYCLE_SECS below). A
++ * radio that stays off is then the caller's to recover, by a module
++ * restart. The helpers time the check with the same values as here. */
++G_STATIC_ASSERT (RADIO_ON_TRIES == MM_FM350GL_ATTACH_RADIO_ON_TRIES);
++G_STATIC_ASSERT (RADIO_ON_RETRY_SECS == MM_FM350GL_ATTACH_RADIO_ON_RETRY_SECS);
++G_STATIC_ASSERT (CFUN_TIMEOUT_SECS == MM_FM350GL_ATTACH_CFUN_TIMEOUT_SECS);
 +
  static void     radio_on          (MMBroadbandModemFm350gl *self);
 +static void     attach_wait_start (MMBroadbandModemFm350gl *self);
  static gboolean radio_on_retry_cb (MMBroadbandModemFm350gl *self);
  static gboolean reattach_cb       (MMBroadbandModemFm350gl *self);
  
-@@ -418,12 +436,49 @@ unlock (MMBroadbandModemFm350gl *self)
+@@ -418,12 +439,49 @@ unlock (MMBroadbandModemFm350gl *self)
      }
  }
  
@@ -243,7 +250,7 @@ index 689ba42..5bb6628 100644
  }
  
  /* The radio may be off: publish what was observed, so that the next enable
-@@ -448,11 +503,14 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
+@@ -448,11 +506,18 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
                   const gchar             *reason)
  {
      if (stopping (self)) {
@@ -253,13 +260,17 @@ index 689ba42..5bb6628 100644
      }
  
 -    if (self->reattach_radio_on_tries < RADIO_ON_TRIES) {
-+    if (self->reattach_radio_on_tries < RADIO_ON_TRIES &&
-+        (!self->attach_set_task ||
-+         g_get_monotonic_time () + ATTACH_RADIO_ON_RETRY_US <= self->attach_set_cycle_until_us)) {
++    if (self->attach_set_task ?
++        (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON,
++                                 g_get_monotonic_time (),
++                                 self->attach_set_wait_until_us,
++                                 self->attach_set_cycle_until_us,
++                                 self->reattach_radio_on_tries) == MM_FM350GL_ATTACH_NEXT_SCHEDULE_RADIO_ON) :
++        self->reattach_radio_on_tries < RADIO_ON_TRIES) {
          mm_obj_warn (self, "radio not back on (try %u of %u), retrying in %us: %s",
                       self->reattach_radio_on_tries, RADIO_ON_TRIES, RADIO_ON_RETRY_SECS, reason);
          schedule (self, RADIO_ON_RETRY_SECS, (GSourceFunc) radio_on_retry_cb);
-@@ -463,6 +521,7 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
+@@ -463,6 +528,7 @@ radio_on_failed (MMBroadbandModemFm350gl *self,
                   "a disable and enable, or a module restart, turns it on",
                   self->reattach_radio_on_tries, reason, mm_modem_power_state_get_string (observed));
      publish_power_state (self, observed);
@@ -267,7 +278,7 @@ index 689ba42..5bb6628 100644
      reattach_finish (self);
  }
  
-@@ -480,6 +539,10 @@ cfun_check_ready (MMBaseModem             *modem,
+@@ -480,6 +546,10 @@ cfun_check_ready (MMBaseModem             *modem,
      if (response && mm_3gpp_parse_cfun_query_response (response, &state, &error) && state == 1) {
          mm_obj_msg (self, "radio back on; the module attaches again with the attach context as now defined");
          publish_power_state (self, MM_MODEM_POWER_STATE_ON);
@@ -278,15 +289,30 @@ index 689ba42..5bb6628 100644
          reattach_finish (self);
          return;
      }
-@@ -510,6 +573,7 @@ power_on_ready (MMBaseModem             *modem,
+@@ -510,6 +580,22 @@ power_on_ready (MMBaseModem             *modem,
          return;
      }
      if (stopping (self)) {
 +        attach_set_fail (self, ATTACH_ERROR_NOT_CHECKED, "modem is going away");
++        reattach_finish (self);
++        return;
++    }
++    /* A +CFUN=1 is sent whatever the time (radio_on_retry_cb), but in an
++     * attach check its read back only while it ends by the deadline. The
++     * radio was asked on but not seen on: the next enable powers it up. */
++    if (self->attach_set_task &&
++        mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED,
++                                g_get_monotonic_time (),
++                                self->attach_set_wait_until_us,
++                                self->attach_set_cycle_until_us,
++                                self->reattach_radio_on_tries) != MM_FM350GL_ATTACH_NEXT_READ_RADIO) {
++        mm_obj_warn (self, "radio on sent; no time left to read it back, power state set to unknown");
++        publish_power_state (self, MM_MODEM_POWER_STATE_UNKNOWN);
++        attach_set_fail (self, ATTACH_ERROR_DETACHED, "radio not read back on in time");
          reattach_finish (self);
          return;
      }
-@@ -527,6 +591,7 @@ static void
+@@ -527,6 +613,7 @@ static void
  radio_on (MMBroadbandModemFm350gl *self)
  {
      if (stopping (self)) {
@@ -294,7 +320,16 @@ index 689ba42..5bb6628 100644
          reattach_finish (self);
          return;
      }
-@@ -559,6 +624,7 @@ radio_off_ready (MMBaseModem             *modem,
+@@ -541,6 +628,8 @@ radio_on (MMBroadbandModemFm350gl *self)
+                               self);
+ }
+ 
++/* The retry turns a radio this cycle turned off back on: it is sent even
++ * when the timer fires late. Only what follows it is bounded. */
+ static gboolean
+ radio_on_retry_cb (MMBroadbandModemFm350gl *self)
+ {
+@@ -559,6 +648,7 @@ radio_off_ready (MMBaseModem             *modem,
      self->reattach_at_in_flight = FALSE;
      if (!mm_base_modem_at_command_finish (modem, res, &error)) {
          if (stopping (self)) {
@@ -302,7 +337,7 @@ index 689ba42..5bb6628 100644
              reattach_finish (self);
              return;
          }
-@@ -613,7 +679,7 @@ operation_lock_ready (MMBaseModem             *modem,
+@@ -613,7 +703,7 @@ operation_lock_ready (MMBaseModem             *modem,
      self->reattach_operation_id = mm_base_modem_operation_lock_finish (modem, res, &error);
      if (self->reattach_operation_id < 0) {
          mm_obj_msg (self, "not touching the radio: %s", error->message);
@@ -311,7 +346,7 @@ index 689ba42..5bb6628 100644
          return;
      }
  
-@@ -743,6 +809,412 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
+@@ -743,6 +833,437 @@ mm_broadband_modem_fm350gl_attach_activated (MMBroadbandModemFm350gl *self)
      self->reattach_exhausted_logged = FALSE;
  }
  
@@ -346,13 +381,18 @@ index 689ba42..5bb6628 100644
 + *   off, on, read back) leave the full wait. A radio that is not back on
 + *   gets a second +CFUN=1 and read back only while they end by then, and
 + *   the wait after it is shortened to fit. Each step is checked against
-+ *   that end when it is sent, not when it was planned: the cycle starts
-+ *   only while off, on and read back fit, and a poll is sent only while its
-+ *   answer is due by then. So the lock is held for at most ATTACH_CYCLE_SECS
-+ *   = 30 s, plus callback delays and, after a late +CFUN=4, the +CFUN=1 and
-+ *   read back that turn the radio on again (it is never left off); the
-+ *   caller's timeout has to cover that plus the profile manager's own
-+ *   commands.
++ *   that end when it is sent, not when it was planned
++ *   (mm_fm350gl_attach_next()): the cycle starts only while off, on and
++ *   read back fit; the wait after the radio is back on starts only while
++ *   the first interval and poll fit, and a poll is sent only while its
++ *   answer is due by then; a +CFUN? read back only while it fits. The one
++ *   exception is a +CFUN=1 that turns back on the radio this check turned
++ *   off: once planned it is sent even late, so the radio is never left off
++ *   by a slow callback, and if its read back no longer fits the check ends
++ *   with the power state published as unknown. So the lock is held for at
++ *   most ATTACH_CYCLE_SECS = 30 s, plus callback delays and that one
++ *   +CFUN=1 (CFUN_TIMEOUT_SECS); the caller's timeout has to cover that
++ *   plus the profile manager's own commands.
 + * - The store completes once the check has ended. The context is stored
 + *   either way, but the store succeeds only when the module was read as
 + *   attached, before or after the cycle. Otherwise it fails with an error
@@ -364,9 +404,9 @@ index 689ba42..5bb6628 100644
 + *   as now written when the pending cycle turns its radio back on). It
 + *   does not count towards the CME 5847 cycles either. */
 +
-+#define ATTACH_CHECK_TIMEOUT_SECS 3
++#define ATTACH_CHECK_TIMEOUT_SECS MM_FM350GL_ATTACH_CHECK_TIMEOUT_SECS
 +#define ATTACH_WAIT_SECS          12
-+#define ATTACH_POLL_SECS          2
++#define ATTACH_POLL_SECS          MM_FM350GL_ATTACH_POLL_SECS
 +#define ATTACH_CYCLE_SECS         (ATTACH_CHECK_TIMEOUT_SECS + 3 * CFUN_TIMEOUT_SECS + ATTACH_WAIT_SECS)
 +
 +typedef struct {
@@ -392,6 +432,29 @@ index 689ba42..5bb6628 100644
 +
 +static gboolean attach_poll_cb (MMBroadbandModemFm350gl *self);
 +
++/* After the radio came back on, or after a poll that did not read attached:
++ * ask again, if the interval and the next +CGATT? end in time; otherwise the
++ * check ends here, without holding the lock for a poll that can't be sent. */
++static void
++attach_poll_next (MMBroadbandModemFm350gl *self,
++                  MMFm350glAttachEvent     event)
++{
++    MMFm350glAttachNext next;
++
++    next = mm_fm350gl_attach_next (event,
++                                   g_get_monotonic_time (),
++                                   self->attach_set_wait_until_us,
++                                   self->attach_set_cycle_until_us,
++                                   self->reattach_radio_on_tries);
++    if (next == MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL) {
++        schedule (self, ATTACH_POLL_SECS, (GSourceFunc) attach_poll_cb);
++        return;
++    }
++    mm_obj_warn (self, "not attached after the radio cycle (%s)", mm_fm350gl_attach_next_get_string (next));
++    attach_set_fail (self, ATTACH_ERROR_DETACHED, "not attached after the radio cycle");
++    reattach_finish (self);
++}
++
 +static void
 +attach_poll_ready (MMBaseModem             *modem,
 +                   GAsyncResult            *res,
@@ -414,14 +477,7 @@ index 689ba42..5bb6628 100644
 +        reattach_finish (self);
 +        return;
 +    }
-+    if (g_get_monotonic_time () < self->attach_set_wait_until_us &&
-+        attach_window_fits (self, ATTACH_POLL_SECS + ATTACH_CHECK_TIMEOUT_SECS)) {
-+        schedule (self, ATTACH_POLL_SECS, (GSourceFunc) attach_poll_cb);
-+        return;
-+    }
-+    mm_obj_warn (self, "not attached after the radio cycle");
-+    attach_set_fail (self, ATTACH_ERROR_DETACHED, "not attached after the radio cycle");
-+    reattach_finish (self);
++    attach_poll_next (self, MM_FM350GL_ATTACH_EVENT_DETACHED);
 +}
 +
 +static gboolean
@@ -434,7 +490,11 @@ index 689ba42..5bb6628 100644
 +        return G_SOURCE_REMOVE;
 +    }
 +    /* A poll whose answer could come after the window is not sent. */
-+    if (!attach_window_fits (self, ATTACH_CHECK_TIMEOUT_SECS)) {
++    if (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_POLL_DUE,
++                                g_get_monotonic_time (),
++                                self->attach_set_wait_until_us,
++                                self->attach_set_cycle_until_us,
++                                self->reattach_radio_on_tries) != MM_FM350GL_ATTACH_NEXT_SEND_POLL) {
 +        mm_obj_warn (self, "not attached after the radio cycle (no time left to ask again)");
 +        attach_set_fail (self, ATTACH_ERROR_DETACHED, "not attached after the radio cycle");
 +        reattach_finish (self);
@@ -456,7 +516,7 @@ index 689ba42..5bb6628 100644
 +{
 +    self->attach_set_wait_until_us = MIN (g_get_monotonic_time () + (gint64) ATTACH_WAIT_SECS * G_USEC_PER_SEC,
 +                                          self->attach_set_cycle_until_us);
-+    schedule (self, ATTACH_POLL_SECS, (GSourceFunc) attach_poll_cb);
++    attach_poll_next (self, MM_FM350GL_ATTACH_EVENT_RADIO_ON);
 +}
 +
 +static void
@@ -724,7 +784,7 @@ index 689ba42..5bb6628 100644
  /*****************************************************************************/
  
  MMBroadbandModemFm350gl *
-@@ -782,6 +1254,17 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -782,6 +1303,17 @@ iface_modem_init (MMIfaceModemInterface *iface)
      iface->create_bearer_finish = create_bearer_finish;
  }
  
@@ -742,7 +802,7 @@ index 689ba42..5bb6628 100644
  static void
  mm_broadband_modem_fm350gl_init (MMBroadbandModemFm350gl *self)
  {
-@@ -803,6 +1286,8 @@ dispose (GObject *object)
+@@ -803,6 +1335,8 @@ dispose (GObject *object)
      }
      if (!self->reattach_at_in_flight && self->reattach_operation_id >= 0)
          reattach_finish (self);
@@ -772,10 +832,10 @@ index 4aaece3..f293084 100644
  
  struct _MMBroadbandModemFm350glClass {
 diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
-index dd330c6..c4d4549 100644
+index dd330c6..220b45f 100644
 --- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
-@@ -562,3 +562,93 @@ mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision)
+@@ -562,3 +562,152 @@ mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision)
          g_assert_not_reached ();
      }
  }
@@ -869,11 +929,70 @@ index dd330c6..c4d4549 100644
 +{
 +    return now_us + (gint64) secs * G_USEC_PER_SEC <= until_us;
 +}
++
++MMFm350glAttachNext
++mm_fm350gl_attach_next (MMFm350glAttachEvent event,
++                        gint64               now_us,
++                        gint64               wait_until_us,
++                        gint64               cycle_until_us,
++                        guint                radio_on_tries)
++{
++    switch (event) {
++    case MM_FM350GL_ATTACH_EVENT_RADIO_ON:
++    case MM_FM350GL_ATTACH_EVENT_DETACHED:
++        /* The interval and the +CGATT? after it must both end in time. */
++        if (now_us < wait_until_us &&
++            mm_fm350gl_attach_step_fits (now_us, cycle_until_us,
++                                         MM_FM350GL_ATTACH_POLL_SECS + MM_FM350GL_ATTACH_CHECK_TIMEOUT_SECS))
++            return MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL;
++        return MM_FM350GL_ATTACH_NEXT_STOP_DETACHED;
++    case MM_FM350GL_ATTACH_EVENT_POLL_DUE:
++        if (mm_fm350gl_attach_step_fits (now_us, cycle_until_us, MM_FM350GL_ATTACH_CHECK_TIMEOUT_SECS))
++            return MM_FM350GL_ATTACH_NEXT_SEND_POLL;
++        return MM_FM350GL_ATTACH_NEXT_STOP_DETACHED;
++    case MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON:
++        /* A retry is planned only while the interval, the +CFUN=1 and its
++         * read back all end in time. */
++        if (radio_on_tries < MM_FM350GL_ATTACH_RADIO_ON_TRIES &&
++            mm_fm350gl_attach_step_fits (now_us, cycle_until_us,
++                                         MM_FM350GL_ATTACH_RADIO_ON_RETRY_SECS + 2 * MM_FM350GL_ATTACH_CFUN_TIMEOUT_SECS))
++            return MM_FM350GL_ATTACH_NEXT_SCHEDULE_RADIO_ON;
++        return MM_FM350GL_ATTACH_NEXT_STOP_RADIO;
++    case MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED:
++        /* The +CFUN=1 went out whatever the time; its read back only in time. */
++        if (mm_fm350gl_attach_step_fits (now_us, cycle_until_us, MM_FM350GL_ATTACH_CFUN_TIMEOUT_SECS))
++            return MM_FM350GL_ATTACH_NEXT_READ_RADIO;
++        return MM_FM350GL_ATTACH_NEXT_STOP_RADIO;
++    default:
++        g_assert_not_reached ();
++    }
++}
++
++const gchar *
++mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next)
++{
++    switch (next) {
++    case MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL:
++        return "ask again";
++    case MM_FM350GL_ATTACH_NEXT_SEND_POLL:
++        return "ask now";
++    case MM_FM350GL_ATTACH_NEXT_SCHEDULE_RADIO_ON:
++        return "turn the radio on again";
++    case MM_FM350GL_ATTACH_NEXT_READ_RADIO:
++        return "read the radio back";
++    case MM_FM350GL_ATTACH_NEXT_STOP_DETACHED:
++        return "not attached in the time left";
++    case MM_FM350GL_ATTACH_NEXT_STOP_RADIO:
++        return "radio not read back on";
++    default:
++        g_assert_not_reached ();
++    }
++}
 diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
-index 99e3d15..19a374c 100644
+index 99e3d15..8a2e161 100644
 --- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
 +++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
-@@ -86,4 +86,60 @@ MMFm350glReattachDecision mm_fm350gl_reattach_decide (guint    cid,
+@@ -86,4 +86,104 @@ MMFm350glReattachDecision mm_fm350gl_reattach_decide (guint    cid,
                                                        guint    connected_bearers);
  const gchar              *mm_fm350gl_reattach_decision_get_string (MMFm350glReattachDecision decision);
  
@@ -933,12 +1052,56 @@ index 99e3d15..19a374c 100644
 +                                                           gint64 until_us,
 +                                                           guint  secs);
 +
++/* The timing of the attach check, in seconds: one +CGATT? may take
++ * ATTACH_CHECK_TIMEOUT_SECS, the polls after the radio cycle are
++ * ATTACH_POLL_SECS apart, one +CFUN command may take CFUN_TIMEOUT_SECS, and
++ * a +CFUN=1 that failed is tried again RADIO_ON_RETRY_SECS later, at most
++ * RADIO_ON_TRIES times in all. */
++#define MM_FM350GL_ATTACH_CHECK_TIMEOUT_SECS  3
++#define MM_FM350GL_ATTACH_POLL_SECS           2
++#define MM_FM350GL_ATTACH_CFUN_TIMEOUT_SECS   5
++#define MM_FM350GL_ATTACH_RADIO_ON_RETRY_SECS 2
++#define MM_FM350GL_ATTACH_RADIO_ON_TRIES      2
++
++/* Where the attach check continues after the radio cycle, and what it does
++ * next there. Each step must end by the deadline when it is sent, not when
++ * it was planned. The one exception is a +CFUN=1 that turns back on the
++ * radio this check turned off: once planned it is always sent, so the radio
++ * is never left off by a late callback, but nothing after it is sent past
++ * the deadline. */
++typedef enum {
++    MM_FM350GL_ATTACH_EVENT_RADIO_ON,          /* +CFUN? read 1: wait for the attach */
++    MM_FM350GL_ATTACH_EVENT_DETACHED,          /* a +CGATT? of that wait did not read attached */
++    MM_FM350GL_ATTACH_EVENT_POLL_DUE,          /* the next +CGATT? of that wait is due */
++    MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON,      /* +CFUN=1 or its read back failed */
++    MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED, /* +CFUN=1 answered */
++} MMFm350glAttachEvent;
++
++typedef enum {
++    MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL,      /* +CGATT? again in ATTACH_POLL_SECS */
++    MM_FM350GL_ATTACH_NEXT_SEND_POLL,          /* +CGATT? now */
++    MM_FM350GL_ATTACH_NEXT_SCHEDULE_RADIO_ON,  /* +CFUN=1 again in RADIO_ON_RETRY_SECS */
++    MM_FM350GL_ATTACH_NEXT_READ_RADIO,         /* +CFUN? now */
++    MM_FM350GL_ATTACH_NEXT_STOP_DETACHED,      /* end: not attached in the time left */
++    MM_FM350GL_ATTACH_NEXT_STOP_RADIO,         /* end: the radio was not read back on */
++} MMFm350glAttachNext;
++
++/* now_us, wait_until_us (end of the wait for the attach) and cycle_until_us
++ * (the deadline) in monotonic microseconds; radio_on_tries: +CFUN=1 sent so
++ * far in this cycle. */
++MMFm350glAttachNext        mm_fm350gl_attach_next         (MMFm350glAttachEvent event,
++                                                           gint64               now_us,
++                                                           gint64               wait_until_us,
++                                                           gint64               cycle_until_us,
++                                                           guint                radio_on_tries);
++const gchar               *mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next);
++
  #endif /* MM_MODEM_HELPERS_FM350GL_H */
 diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
-index 5c87663..61be2f7 100644
+index 5c87663..39f64a1 100644
 --- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
 +++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
-@@ -484,6 +484,108 @@ test_reattach_decision_strings (void)
+@@ -484,6 +484,194 @@ test_reattach_decision_strings (void)
          g_assert_nonnull (mm_fm350gl_reattach_decision_get_string (d));
  }
  
@@ -1044,10 +1207,96 @@ index 5c87663..61be2f7 100644
 +    g_assert_false (mm_fm350gl_attach_step_fits (26 * G_USEC_PER_SEC, until, 5));
 +}
 +
++/* The callbacks after the radio cycle (mm_fm350gl_attach_next ()), with
++ * the lock taken at 0 s and the deadline at 30 s. */
++
++#define SECS(n) ((gint64) (n) * G_USEC_PER_SEC)
++
++static void
++test_attach_wait_starts_only_if_the_first_poll_fits (void)
++{
++    const gint64 until = SECS (30);
++
++    /* Radio back on at 29 s: the first interval (2 s) and +CGATT? (3 s)
++     * would end at 34 s, so the check ends now instead of holding the lock
++     * until 31 s only to drop the poll. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON, SECS (29), until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++    /* Back on at 25 s: interval and poll end exactly at 30 s. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON, SECS (25), until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL);
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON, SECS (25) + 1, until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++    /* Back on in time (13 s, the wait runs until 25 s). */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON, SECS (13), SECS (25), until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL);
++    /* Past the deadline altogether. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON, SECS (31), until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++}
++
++static void
++test_attach_wait_polls_only_by_the_deadline (void)
++{
++    const gint64 until = SECS (30);
++
++    /* A detached reply inside the wait: ask again. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_DETACHED, SECS (20), SECS (25), until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL);
++    /* The wait is over. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_DETACHED, SECS (25), SECS (25), until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++    /* Inside the wait, but interval and poll would end after 30 s. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_DETACHED, SECS (26), until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++    /* The poll timer fires: sent only while its answer is due by 30 s,
++     * however late the timer is. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_POLL_DUE, SECS (27), until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_SEND_POLL);
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_POLL_DUE, SECS (27) + 1, until, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_DETACHED);
++}
++
++static void
++test_attach_radio_on_retry_bounded_when_sent (void)
++{
++    const gint64 until = SECS (30);
++
++    /* A failed +CFUN=1 at 18 s: interval (2 s), +CFUN=1 and read back (5 s
++     * each) end at 30 s, so a retry is planned. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON, SECS (18), 0, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_SCHEDULE_RADIO_ON);
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON, SECS (18) + 1, 0, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_RADIO);
++    /* Both tries used. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_NOT_ON, SECS (5), 0, until, 2),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_RADIO);
++    /* Its timer fires late, at 23 s. The +CFUN=1 still goes out, since the
++     * radio is off, and answers by 28 s; a read back would end at 33 s, so
++     * it is not sent and the check ends. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED, SECS (28), 0, until, 2),
++                     ==, MM_FM350GL_ATTACH_NEXT_STOP_RADIO);
++    /* On time: sent at 20 s, answered at 25 s, read back by 30 s. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED, SECS (25), 0, until, 2),
++                     ==, MM_FM350GL_ATTACH_NEXT_READ_RADIO);
++    /* The first +CFUN=1 after the cycle started at 15 s: read back fits. */
++    g_assert_cmpint (mm_fm350gl_attach_next (MM_FM350GL_ATTACH_EVENT_RADIO_ON_ANSWERED, SECS (20), 0, until, 1),
++                     ==, MM_FM350GL_ATTACH_NEXT_READ_RADIO);
++}
++
++static void
++test_attach_next_strings (void)
++{
++    guint i;
++
++    for (i = MM_FM350GL_ATTACH_NEXT_SCHEDULE_POLL; i <= MM_FM350GL_ATTACH_NEXT_STOP_RADIO; i++)
++        g_assert_nonnull (mm_fm350gl_attach_next_get_string ((MMFm350glAttachNext) i));
++}
++
  int
  main (int argc, char **argv)
  {
-@@ -517,5 +619,15 @@ main (int argc, char **argv)
+@@ -517,5 +705,19 @@ main (int argc, char **argv)
      g_test_add_func ("/MM/fm350gl/reattach/cooldown-and-cap", test_reattach_cooldown_and_cap);
      g_test_add_func ("/MM/fm350gl/reattach/decision-strings", test_reattach_decision_strings);
  
@@ -1060,6 +1309,10 @@ index 5c87663..61be2f7 100644
 +    g_test_add_func ("/MM/fm350gl/attach-set/cgatt-invalid", test_cgatt_response_invalid);
 +    g_test_add_func ("/MM/fm350gl/attach-set/check-cycles-only-when-read-detached", test_attach_check_cycles_only_when_read_detached);
 +    g_test_add_func ("/MM/fm350gl/attach-set/step-fits-by-the-deadline", test_attach_step_fits_by_the_deadline);
++    g_test_add_func ("/MM/fm350gl/attach-set/wait-starts-only-if-the-first-poll-fits", test_attach_wait_starts_only_if_the_first_poll_fits);
++    g_test_add_func ("/MM/fm350gl/attach-set/wait-polls-only-by-the-deadline", test_attach_wait_polls_only_by_the_deadline);
++    g_test_add_func ("/MM/fm350gl/attach-set/radio-on-retry-bounded-when-sent", test_attach_radio_on_retry_bounded_when_sent);
++    g_test_add_func ("/MM/fm350gl/attach-set/next-strings", test_attach_next_strings);
 +
      return g_test_run ();
  }

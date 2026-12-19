@@ -332,10 +332,15 @@ the module is detached:
   bearers are counted again, since connection attempts don't take the operation lock, and
   the radio cycles once (`+CFUN=4`, one `+CFUN=1`, `+CFUN?` must read 1); then `+CGATT?`
   is polled every 2 s for up to 12 s. No answer or an answer that can't be read: the
-  radio is left alone. Each step (the radio cycle, a second `+CFUN=1`, each poll with its
-  interval) is sent only if it ends within 30 s of taking the lock (3 s check, three 5 s
-  `CFUN` steps, 12 s wait), so a late callback shortens the wait instead of stretching the
-  lock. A radio that was turned off is always turned on again.
+  radio is left alone. Each step (the radio cycle, a second `+CFUN=1`, the first poll and
+  each later one with its interval, the `+CFUN?` read-back) is sent only if it ends within
+  30 s of taking the lock (3 s check, three 5 s `CFUN` steps, 12 s wait). The check runs
+  when the step is sent, not when its timer was scheduled, so a late callback shortens or
+  ends the wait instead of stretching the lock. One exception: a radio that was turned off
+  is always turned on again, so a `+CFUN=1` already scheduled is sent even when its timer
+  fires late. The lock is then held for at most 30 s, plus callback delay, plus that one
+  5 s `+CFUN=1`. If no time is left to read the radio back after a `+CFUN=1`, the power
+  state is set to unknown and the store fails as detached.
 - The context is stored in every case. The store succeeds only when the module was read as
   attached, before or after the cycle, so a success is fresh evidence of the attach.
   Otherwise it fails, and the error message starts with a stable tag: `fm350gl attach
