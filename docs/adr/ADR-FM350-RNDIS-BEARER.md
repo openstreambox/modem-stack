@@ -389,7 +389,9 @@ So the plugin overrides `register_in_network`:
   generic `+COPS` command, as before.
 - The mode is read with the plugin's own parser, which accepts a bare `+COPS: <mode>`
   reply as well as the full one; the generic `+COPS?` parser requires the format and
-  operator fields.
+  operator fields. The reply must hold exactly one `+COPS:` line, starting its line. A
+  second one, agreeing or not, or a `+COPS:` inside other text counts as unreadable and
+  keeps the `+COPS` command.
 
 A connection attempt with a wrong APN in the attach context still fails, now by the
 registration check's timeout instead of a held port. A `Register` call for automatic
@@ -402,11 +404,17 @@ cancellable, so the superseded connect can see the manual registration as its ow
 The override doesn't change that path; a fix belongs in the core.
 
 Tests in `src/plugins/fm350gl/tests/` cover the mode parse (the detached and registered
-replies, bare `+COPS: <mode>`, invalid replies) and the decision: automatic skips; manual,
-deregistered and a manual operator send; a failed or unreadable read sends.
-`test-fm350-patch-contract.sh` guards the series order, the override, that only mode 0
-skips, that a failed read and a manual operator chain to the generic code, and that the
-plugin sends no `+COPS` set command of its own.
+replies, bare `+COPS: <mode>`, invalid replies, a `+COPS:` inside other text, repeated or
+conflicting lines) and the decision: automatic skips; manual, deregistered and a manual
+operator send; a failed or unreadable read sends. The decision and the dispatch after it
+are helpers (`mm_fm350gl_register_start()`, `mm_fm350gl_register_after_read()`) that act
+through a table of the plugin's moves, so the tests also drive the dispatch with a fake
+parent: automatic mode skips without calling the parent, any other mode or an unreadable
+reply calls the parent once, and a manual operator calls it without reading `+COPS?`.
+`test-fm350-patch-contract.sh` guards the series order, the override, that the plugin
+calls those helpers and doesn't branch on the decision itself, that the moves map to the
+right functions, that only mode 0 skips, that a failed read and a manual operator chain to
+the generic code, and that the plugin sends no `+COPS` set command of its own.
 
 Measured with patches `0001`–`0007` on the same unit: on the NetworkManager reset
 attempt (twice, the attempt within 0.2 s of the prediction) the plugin read

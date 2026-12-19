@@ -161,13 +161,53 @@ grep -Fq '+    return (mode == 0) ? MM_FM350GL_REGISTER_SKIP_COPS : MM_FM350GL_R
 	fail 'FM350 register skips +COPS=0 for a mode other than automatic'
 grep -Fq '+    if (!cops_read_reply || !mm_fm350gl_parse_cops_mode (cops_read_reply, &mode, NULL))' "$REGISTER_PATCH" ||
 	fail 'FM350 register may skip +COPS=0 when +COPS? could not be read'
-grep -Fq '+        register_in_network_chain_parent (self, operator_id, task);' "$REGISTER_PATCH" ||
+# The parser takes exactly one +COPS: line, and it must start its line.
+grep -Fq '+        if (!cops_tag_starts_line (reply, p)) {' "$REGISTER_PATCH" ||
+	fail 'FM350 register may read a +COPS: inside other text as the mode'
+grep -Fq '"more than one +COPS: line in the reply"' "$REGISTER_PATCH" ||
+	fail 'FM350 register may take one of several +COPS: lines as the mode'
+# The decision on the read and the dispatch after it are helpers the unit tests drive with a fake
+# parent; the plugin supplies the moves and never branches on the decision itself.
+grep -Fq '+    mm_fm350gl_register_start (operator_id, &register_ops, g_task_new (self, cancellable, callback, user_data));' "$REGISTER_PATCH" ||
+	fail 'FM350 register_in_network no longer starts through the tested helper'
+grep -Fq '+    mm_fm350gl_register_after_read (response, &register_ops, task);' "$REGISTER_PATCH" ||
+	fail 'FM350 +COPS? callback no longer hands the reply to the tested helper'
+for op in 'chain_parent = register_ops_chain_parent' 'read_mode    = register_ops_read_mode' \
+	'skip         = register_ops_skip' 'log_decision = register_ops_log_decision'; do
+	grep -Fq "+    .$op," "$REGISTER_PATCH" || fail "FM350 register moves no longer map .$op"
+done
+register_plugin=$(awk '/^diff --git / { f = ($3 == "a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c") } f' "$REGISTER_PATCH")
+[ -n "$register_plugin" ] || fail 'register patch no longer changes the FM350 modem'
+if printf '%s\n' "$register_plugin" | grep -Eq '^\+.*(MM_FM350GL_REGISTER_(SKIP|SEND)_COPS|mm_fm350gl_register_decide)'; then
+	fail 'FM350 plugin branches on the register decision outside the helper the unit tests drive'
+fi
+register_helpers=$(awk '/^diff --git / { f = ($3 == "a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c") } f' "$REGISTER_PATCH")
+[ -n "$register_helpers" ] || fail 'register patch no longer changes the FM350 helpers'
+register_fn() {
+	printf '%s\n' "$1" | awk -v fn="+$2 (" 'index($0, fn) == 1 { f = 1 } f { print } f && $0 == "+}" { exit }'
+}
+register_fn "$register_plugin" register_ops_skip | grep -Fq '+    g_task_return_boolean (task, TRUE);' ||
+	fail 'FM350 skip move no longer reports the registration request done'
+if register_fn "$register_plugin" register_ops_skip | grep -Eq 'register_in_network|mm_base_modem_at_command'; then
+	fail 'FM350 skip move still sends a command'
+fi
+register_fn "$register_plugin" register_ops_chain_parent | grep -Fq '+    iface_modem_3gpp_parent->register_in_network (' ||
+	fail 'FM350 chain move no longer calls the generic register_in_network'
+register_fn "$register_plugin" register_ops_read_mode | grep -Fq '+                              "+COPS?",' ||
+	fail 'FM350 read move no longer sends +COPS?'
+register_fn "$register_helpers" mm_fm350gl_register_after_read |
+	awk '/^\+    if \(decision == MM_FM350GL_REGISTER_SKIP_COPS\)$/ { getline; ok = ($0 == "+        ops->skip (user_data);") } END { exit !ok }' ||
+	fail 'FM350 register skips +COPS=0 on a decision other than SKIP_COPS'
+register_fn "$register_helpers" mm_fm350gl_register_start |
+	awk '/^\+    if \(operator_id\)$/ { getline; ok = ($0 == "+        ops->chain_parent (operator_id, user_data);") } END { exit !ok }' ||
 	fail 'FM350 register no longer passes a manual operator to the generic +COPS=1'
 if grep -Eq '^\+.*"\+COPS=' "$REGISTER_PATCH"; then
 	fail 'FM350 register sends its own +COPS set command instead of the generic one'
 fi
 for t in test_register_skips_cops_when_automatic test_register_sends_cops_when_manual \
-	test_register_sends_cops_when_read_fails test_cops_mode_invalid; do
+	test_register_sends_cops_when_read_fails test_cops_mode_invalid test_cops_mode_line_anchored test_cops_mode_unreliable \
+	test_register_flow_automatic_skips test_register_flow_other_mode_chains \
+	test_register_flow_unreadable_chains test_register_flow_manual_operator; do
 	grep -Fq "$t);" "$REGISTER_PATCH" || fail "register patch lost its test $t"
 done
 
@@ -181,4 +221,4 @@ printf 'PASS: series keeps the bounded radio cycle after CME 5847 on the attach 
 
 printf 'PASS: series keeps the radio cycle after the attach context is written while detached, and its tests\n'
 
-printf 'PASS: series keeps the skip of +COPS=0 when the module already selects automatically, and its tests\n'
+printf 'PASS: series keeps the skip of +COPS=0 when the module already selects automatically, its tested dispatch and its tests\n'

@@ -24,7 +24,15 @@ Description: Skip +COPS=0 when the module already selects automatically
  other mode, and a +COPS? that fails or can't be read keep the generic
  +COPS command. The mode is read with the plugin's own parser, which also
  accepts a bare +COPS: <mode> reply; the generic one requires the format
- and operator fields.
+ and operator fields. The reply must hold exactly one +COPS: line, at the
+ start of its line: a second one, agreeing or not, or a +COPS: inside
+ other text counts as unreadable and keeps the +COPS command.
+ .
+ The decision and the dispatch that follows it are helpers,
+ mm_fm350gl_register_start() and mm_fm350gl_register_after_read(), which
+ act through a table of the plugin's moves (chain the parent, read
+ +COPS?, skip, log). The unit tests drive them with a fake parent and
+ port, so the skip branch and the fallback are checked together.
  .
  Only a connection attempt's or a Register call's automatic registration
  is affected. A Register call asking for automatic selection on a module
@@ -38,14 +46,14 @@ Last-Update: 2026-12-19
 
 See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.7.
 ---
- .../fm350gl/mm-broadband-modem-fm350gl.c      | 110 ++++++++++++++++++
- .../fm350gl/mm-modem-helpers-fm350gl.c        |  60 ++++++++++
- .../fm350gl/mm-modem-helpers-fm350gl.h        |  27 +++++
- .../tests/test-modem-helpers-fm350gl.c        |  82 +++++++++++++
- 4 files changed, 279 insertions(+)
+ .../fm350gl/mm-broadband-modem-fm350gl.c      | 132 +++++++++
+ .../fm350gl/mm-modem-helpers-fm350gl.c        | 112 ++++++++
+ .../fm350gl/mm-modem-helpers-fm350gl.h        |  55 ++++
+ .../tests/test-modem-helpers-fm350gl.c        | 267 ++++++++++++++++++
+ 4 files changed, 566 insertions(+)
 
 diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
-index cc94f35..37c34b0 100644
+index cc94f35..425356b 100644
 --- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
 @@ -23,13 +23,16 @@
@@ -65,7 +73,7 @@ index cc94f35..37c34b0 100644
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_PROFILE_MANAGER, iface_modem_3gpp_profile_manager_init))
  
  static void
-@@ -1286,6 +1289,104 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
+@@ -1286,6 +1289,126 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
                           NULL);
  }
  
@@ -74,7 +82,7 @@ index cc94f35..37c34b0 100644
 + *
 + * Skip the generic +COPS=0 when +COPS? already reads automatic selection:
 + * the first one after a detach holds the AT port for its full 120 s
-+ * timeout. See mm_fm350gl_register_decide(). */
++ * timeout. See mm_fm350gl_register_after_read(). */
 +
 +static gboolean
 +modem_3gpp_register_in_network_finish (MMIfaceModem3gpp  *self,
@@ -98,17 +106,65 @@ index cc94f35..37c34b0 100644
 +    g_object_unref (task);
 +}
 +
++static void register_cops_read_ready (MMBaseModem  *self,
++                                      GAsyncResult *res,
++                                      GTask        *task);
++
 +static void
-+register_in_network_chain_parent (MMIfaceModem3gpp *self,
-+                                  const gchar      *operator_id,
-+                                  GTask            *task)
++register_ops_chain_parent (const gchar *operator_id,
++                           gpointer     user_data)
 +{
-+    iface_modem_3gpp_parent->register_in_network (self,
++    GTask *task = user_data;
++
++    iface_modem_3gpp_parent->register_in_network (MM_IFACE_MODEM_3GPP (g_task_get_source_object (task)),
 +                                                  operator_id,
 +                                                  g_task_get_cancellable (task),
 +                                                  (GAsyncReadyCallback)parent_register_in_network_ready,
 +                                                  task);
 +}
++
++static void
++register_ops_read_mode (gpointer user_data)
++{
++    GTask *task = user_data;
++
++    mm_base_modem_at_command (MM_BASE_MODEM (g_task_get_source_object (task)),
++                              "+COPS?",
++                              5,
++                              FALSE,
++                              (GAsyncReadyCallback)register_cops_read_ready,
++                              task);
++}
++
++static void
++register_ops_skip (gpointer user_data)
++{
++    GTask *task = user_data;
++
++    /* The generic registration checks follow, as after +COPS=0 */
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++register_ops_log_decision (MMFm350glRegister  decision,
++                           const gchar       *cops_read_reply,
++                           gpointer           user_data)
++{
++    mm_obj_info (g_task_get_source_object (G_TASK (user_data)),
++                 "automatic registration: %s (+COPS? %s)",
++                 mm_fm350gl_register_get_string (decision),
++                 cops_read_reply ? cops_read_reply : "unreadable");
++}
++
++/* The decision and the dispatch live in mm_fm350gl_register_start() and
++ * mm_fm350gl_register_after_read(), which the unit tests drive with a fake */
++static const MMFm350glRegisterOps register_ops = {
++    .chain_parent = register_ops_chain_parent,
++    .read_mode    = register_ops_read_mode,
++    .skip         = register_ops_skip,
++    .log_decision = register_ops_log_decision,
++};
 +
 +static void
 +register_cops_read_ready (MMBaseModem  *self,
@@ -117,7 +173,6 @@ index cc94f35..37c34b0 100644
 +{
 +    const gchar       *response;
 +    g_autoptr(GError)  error = NULL;
-+    MMFm350glRegister  decision;
 +
 +    response = mm_base_modem_at_command_finish (self, res, &error);
 +    if (g_task_return_error_if_cancelled (task)) {
@@ -127,17 +182,7 @@ index cc94f35..37c34b0 100644
 +    if (!response)
 +        mm_obj_dbg (self, "couldn't read the network selection mode: %s", error->message);
 +
-+    decision = mm_fm350gl_register_decide (NULL, response);
-+    mm_obj_info (self, "automatic registration: %s (+COPS? %s)",
-+                 mm_fm350gl_register_get_string (decision),
-+                 response ? response : "unreadable");
-+    if (decision == MM_FM350GL_REGISTER_SKIP_COPS) {
-+        /* The generic registration checks follow, as after +COPS=0 */
-+        g_task_return_boolean (task, TRUE);
-+        g_object_unref (task);
-+        return;
-+    }
-+    register_in_network_chain_parent (MM_IFACE_MODEM_3GPP (self), NULL, task);
++    mm_fm350gl_register_after_read (response, &register_ops, task);
 +}
 +
 +static void
@@ -147,22 +192,7 @@ index cc94f35..37c34b0 100644
 +                                GAsyncReadyCallback  callback,
 +                                gpointer             user_data)
 +{
-+    GTask *task;
-+
-+    task = g_task_new (self, cancellable, callback, user_data);
-+
-+    /* A manual operator: the generic +COPS=1 */
-+    if (operator_id) {
-+        register_in_network_chain_parent (self, operator_id, task);
-+        return;
-+    }
-+
-+    mm_base_modem_at_command (MM_BASE_MODEM (self),
-+                              "+COPS?",
-+                              5,
-+                              FALSE,
-+                              (GAsyncReadyCallback)register_cops_read_ready,
-+                              task);
++    mm_fm350gl_register_start (operator_id, &register_ops, g_task_new (self, cancellable, callback, user_data));
 +}
 +
 +/*****************************************************************************/
@@ -170,7 +200,7 @@ index cc94f35..37c34b0 100644
  static void
  iface_modem_init (MMIfaceModemInterface *iface)
  {
-@@ -1303,6 +1404,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
+@@ -1303,6 +1426,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
      iface->create_bearer_finish = create_bearer_finish;
  }
  
@@ -187,29 +217,54 @@ index cc94f35..37c34b0 100644
  iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface)
  {
 diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
-index 220b45f..dc49cfb 100644
+index 220b45f..a6f1e95 100644
 --- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
 +++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
-@@ -711,3 +711,63 @@ mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next)
+@@ -711,3 +711,115 @@ mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next)
          g_assert_not_reached ();
      }
  }
++
++/* Where the "+COPS:" at p starts a line, leading blanks aside */
++static gboolean
++cops_tag_starts_line (const gchar *reply,
++                      const gchar *p)
++{
++    while (p > reply && (p[-1] == ' ' || p[-1] == '\t'))
++        p--;
++    return (p == reply || p[-1] == '\r' || p[-1] == '\n');
++}
 +
 +gboolean
 +mm_fm350gl_parse_cops_mode (const gchar  *reply,
 +                            guint        *out_mode,
 +                            GError      **error)
 +{
++    const gchar *line = NULL;
 +    const gchar *p;
 +    gchar       *end = NULL;
 +    guint64      mode;
 +
-+    p = reply ? strstr (reply, "+COPS:") : NULL;
-+    if (!p) {
++    /* Exactly one +COPS: line, and no +COPS: anywhere else: a reply with a
++     * second mode line, agreeing or not, or a tag inside other text can't be
++     * trusted to say the module is in automatic selection. */
++    for (p = reply ? strstr (reply, "+COPS:") : NULL; p; p = strstr (p + 1, "+COPS:")) {
++        if (!cops_tag_starts_line (reply, p)) {
++            g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "+COPS: inside a line of the reply");
++            return FALSE;
++        }
++        if (line) {
++            g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "more than one +COPS: line in the reply");
++            return FALSE;
++        }
++        line = p;
++    }
++    if (!line) {
 +        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no +COPS: in the reply");
 +        return FALSE;
 +    }
-+    p += strlen ("+COPS:");
++
++    p = line + strlen ("+COPS:");
 +    while (*p == ' ')
 +        p++;
 +    if (!g_ascii_isdigit (*p)) {
@@ -254,11 +309,38 @@ index 220b45f..dc49cfb 100644
 +        return "unknown";
 +    }
 +}
++
++void
++mm_fm350gl_register_start (const gchar                *operator_id,
++                           const MMFm350glRegisterOps *ops,
++                           gpointer                    user_data)
++{
++    /* A manual operator: the generic +COPS=1, no read */
++    if (operator_id)
++        ops->chain_parent (operator_id, user_data);
++    else
++        ops->read_mode (user_data);
++}
++
++void
++mm_fm350gl_register_after_read (const gchar                *cops_read_reply,
++                                const MMFm350glRegisterOps *ops,
++                                gpointer                    user_data)
++{
++    MMFm350glRegister decision;
++
++    decision = mm_fm350gl_register_decide (NULL, cops_read_reply);
++    ops->log_decision (decision, cops_read_reply, user_data);
++    if (decision == MM_FM350GL_REGISTER_SKIP_COPS)
++        ops->skip (user_data);
++    else
++        ops->chain_parent (NULL, user_data);
++}
 diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
-index 8a2e161..b10e297 100644
+index 8a2e161..9b3c5b7 100644
 --- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
 +++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
-@@ -186,4 +186,31 @@ MMFm350glAttachNext        mm_fm350gl_attach_next         (MMFm350glAttachEvent
+@@ -186,4 +186,59 @@ MMFm350glAttachNext        mm_fm350gl_attach_next         (MMFm350glAttachEvent
                                                             guint                radio_on_tries);
  const gchar               *mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next);
  
@@ -279,7 +361,9 @@ index 8a2e161..b10e297 100644
 +} MMFm350glRegister;
 +
 +/* <mode> of a +COPS? reply; the other fields may be missing or empty
-+ * ("+COPS: 0", "+COPS:0,255,\"\",0"). */
++ * ("+COPS: 0", "+COPS:0,255,\"\",0"). The reply must hold exactly one
++ * +COPS: line, starting its line; a second one, agreeing or not, or a
++ * +COPS: inside other text fails the parse. */
 +gboolean                   mm_fm350gl_parse_cops_mode      (const gchar  *reply,
 +                                                            guint        *out_mode,
 +                                                            GError      **error);
@@ -289,12 +373,46 @@ index 8a2e161..b10e297 100644
 +                                                            const gchar  *cops_read_reply);
 +const gchar               *mm_fm350gl_register_get_string  (MMFm350glRegister decision);
 +
++/* The register step's moves, given by the plugin (its parent's
++ * register_in_network and its AT port) or by a test's fake. */
++typedef struct {
++    /* the generic register_in_network: +COPS=0 for NULL, +COPS=1 for an operator */
++    void (* chain_parent) (const gchar       *operator_id,
++                           gpointer           user_data);
++    /* send +COPS?; its reply comes back to mm_fm350gl_register_after_read() */
++    void (* read_mode)    (gpointer           user_data);
++    /* the request is done, no +COPS set command: the generic checks follow */
++    void (* skip)         (gpointer           user_data);
++    /* the decision on a +COPS? reply, before it is acted on */
++    void (* log_decision) (MMFm350glRegister  decision,
++                           const gchar       *cops_read_reply,
++                           gpointer           user_data);
++} MMFm350glRegisterOps;
++
++/* A manual operator chains to the parent, automatic reads +COPS? first */
++void                       mm_fm350gl_register_start       (const gchar                *operator_id,
++                                                            const MMFm350glRegisterOps *ops,
++                                                            gpointer                    user_data);
++/* cops_read_reply NULL when +COPS? failed: skip on mode 0, else chain the
++ * parent for the generic +COPS=0 */
++void                       mm_fm350gl_register_after_read  (const gchar                *cops_read_reply,
++                                                            const MMFm350glRegisterOps *ops,
++                                                            gpointer                    user_data);
++
  #endif /* MM_MODEM_HELPERS_FM350GL_H */
 diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
-index 39f64a1..f69048f 100644
+index 39f64a1..7a79c37 100644
 --- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
 +++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
-@@ -672,6 +672,81 @@ test_attach_next_strings (void)
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <glib.h>
++#include <string.h>
+ 
+ #define _LIBMM_INSIDE_MM
+ #include <libmm-glib.h>
+@@ -672,6 +673,259 @@ test_attach_next_strings (void)
          g_assert_nonnull (mm_fm350gl_attach_next_get_string ((MMFm350glAttachNext) i));
  }
  
@@ -335,6 +453,46 @@ index 39f64a1..f69048f 100644
 +}
 +
 +static void
++test_cops_mode_line_anchored (void)
++{
++    guint             mode = 9;
++    g_autoptr(GError) error = NULL;
++
++    /* The mode line counts wherever it sits; other lines are left alone */
++    g_assert_true (mm_fm350gl_parse_cops_mode ("\r\n+COPS: 0\r\n\r\n", &mode, &error));
++    g_assert_no_error (error);
++    g_assert_cmpuint (mode, ==, 0);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("+CREG: 0,1\r\n+COPS: 1,2,\"26201\",7", &mode, &error));
++    g_assert_cmpuint (mode, ==, 1);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("  +COPS: 0", &mode, &error));
++    g_assert_cmpuint (mode, ==, 0);
++}
++
++static void
++test_cops_mode_unreliable (void)
++{
++    /* +COPS: in the middle of a line, or more than one mode line, agreeing or not */
++    const gchar *bad[] = {
++        "junk+COPS: 0",
++        "OK +COPS: 0",
++        "+COPS: 0\r\njunk+COPS: 1",
++        "+COPS: 0\r\n+COPS: 1",
++        "+COPS: 1\r\n+COPS: 0",
++        "+COPS: 0\r\n+COPS: 0",
++        "+COPS: 0\r\n+COPS: x",
++    };
++    guint        i;
++
++    for (i = 0; i < G_N_ELEMENTS (bad); i++) {
++        guint             mode = 0;
++        g_autoptr(GError) error = NULL;
++
++        g_assert_false (mm_fm350gl_parse_cops_mode (bad[i], &mode, &error));
++        g_assert_nonnull (error);
++    }
++}
++
++static void
 +test_register_skips_cops_when_automatic (void)
 +{
 +    /* The reply seen before every 120 s +COPS=0 on the bench */
@@ -363,6 +521,144 @@ index 39f64a1..f69048f 100644
 +    g_assert_cmpint (mm_fm350gl_register_decide (NULL, ""), ==, MM_FM350GL_REGISTER_SEND_COPS);
 +    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "OK"), ==, MM_FM350GL_REGISTER_SEND_COPS);
 +    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: x"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    /* A mode 0 that can't be trusted */
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "junk+COPS: 0"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: 0\r\n+COPS: 1"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++}
++
++/* A fake parent and AT port for the register step: it records what the
++ * plugin's register_in_network would do, so the read's decision and the
++ * dispatch that follows it are checked together. */
++typedef struct {
++    guint              reads;
++    guint              skips;
++    guint              parent_calls;
++    gchar             *parent_operator;
++    guint              decisions;
++    MMFm350glRegister  decision;
++} FakeParent;
++
++static void
++fake_chain_parent (const gchar *operator_id,
++                   gpointer     user_data)
++{
++    FakeParent *fake = user_data;
++
++    fake->parent_calls++;
++    g_free (fake->parent_operator);
++    fake->parent_operator = g_strdup (operator_id);
++}
++
++static void
++fake_read_mode (gpointer user_data)
++{
++    ((FakeParent *) user_data)->reads++;
++}
++
++static void
++fake_skip (gpointer user_data)
++{
++    ((FakeParent *) user_data)->skips++;
++}
++
++static void
++fake_log_decision (MMFm350glRegister  decision,
++                   const gchar       *reply,
++                   gpointer           user_data)
++{
++    FakeParent *fake = user_data;
++
++    fake->decisions++;
++    fake->decision = decision;
++}
++
++static const MMFm350glRegisterOps fake_ops = {
++    .chain_parent = fake_chain_parent,
++    .read_mode    = fake_read_mode,
++    .skip         = fake_skip,
++    .log_decision = fake_log_decision,
++};
++
++/* One register step: start it, and answer its +COPS? read with reply */
++static void
++fake_register (FakeParent  *fake,
++               const gchar *operator_id,
++               const gchar *reply)
++{
++    g_free (fake->parent_operator);
++    memset (fake, 0, sizeof (*fake));
++    mm_fm350gl_register_start (operator_id, &fake_ops, fake);
++    if (fake->reads)
++        mm_fm350gl_register_after_read (reply, &fake_ops, fake);
++    /* Every step ends once: skipped, or handed to the parent */
++    g_assert_cmpuint (fake->skips + fake->parent_calls, ==, 1);
++}
++
++static void
++test_register_flow_automatic_skips (void)
++{
++    FakeParent fake = { 0 };
++
++    fake_register (&fake, NULL, "\r\n+COPS:0,255,\"\",0\r\n");
++    g_assert_cmpuint (fake.reads, ==, 1);
++    g_assert_cmpuint (fake.skips, ==, 1);
++    g_assert_cmpuint (fake.parent_calls, ==, 0);
++    g_assert_cmpuint (fake.decisions, ==, 1);
++    g_assert_cmpint (fake.decision, ==, MM_FM350GL_REGISTER_SKIP_COPS);
++    g_free (fake.parent_operator);
++}
++
++static void
++test_register_flow_other_mode_chains (void)
++{
++    const gchar *replies[] = { "+COPS: 1,2,\"26201\",7", "+COPS: 2", "+COPS: 4,2,\"26201\",7" };
++    FakeParent   fake = { 0 };
++    guint        i;
++
++    for (i = 0; i < G_N_ELEMENTS (replies); i++) {
++        fake_register (&fake, NULL, replies[i]);
++        g_assert_cmpuint (fake.reads, ==, 1);
++        g_assert_cmpuint (fake.skips, ==, 0);
++        g_assert_cmpuint (fake.parent_calls, ==, 1);
++        /* The generic +COPS=0 */
++        g_assert_null (fake.parent_operator);
++        g_assert_cmpint (fake.decision, ==, MM_FM350GL_REGISTER_SEND_COPS);
++    }
++    g_free (fake.parent_operator);
++}
++
++static void
++test_register_flow_unreadable_chains (void)
++{
++    const gchar *replies[] = { NULL, "", "OK", "junk+COPS: 0", "+COPS: 0\r\n+COPS: 1", "+COPS: 0\r\n+COPS: 0" };
++    FakeParent   fake = { 0 };
++    guint        i;
++
++    for (i = 0; i < G_N_ELEMENTS (replies); i++) {
++        fake_register (&fake, NULL, replies[i]);
++        g_assert_cmpuint (fake.reads, ==, 1);
++        g_assert_cmpuint (fake.skips, ==, 0);
++        g_assert_cmpuint (fake.parent_calls, ==, 1);
++        g_assert_null (fake.parent_operator);
++        g_assert_cmpuint (fake.decisions, ==, 1);
++        g_assert_cmpint (fake.decision, ==, MM_FM350GL_REGISTER_SEND_COPS);
++    }
++    g_free (fake.parent_operator);
++}
++
++static void
++test_register_flow_manual_operator (void)
++{
++    FakeParent fake = { 0 };
++
++    /* No +COPS? read: the operator goes straight to the generic +COPS=1 */
++    fake_register (&fake, "26201", "+COPS: 0");
++    g_assert_cmpuint (fake.reads, ==, 0);
++    g_assert_cmpuint (fake.skips, ==, 0);
++    g_assert_cmpuint (fake.parent_calls, ==, 1);
++    g_assert_cmpstr (fake.parent_operator, ==, "26201");
++    g_assert_cmpuint (fake.decisions, ==, 0);
++    g_free (fake.parent_operator);
 +}
 +
 +static void
@@ -376,15 +672,21 @@ index 39f64a1..f69048f 100644
  int
  main (int argc, char **argv)
  {
-@@ -719,5 +794,12 @@ main (int argc, char **argv)
+@@ -719,5 +973,18 @@ main (int argc, char **argv)
      g_test_add_func ("/MM/fm350gl/attach-set/radio-on-retry-bounded-when-sent", test_attach_radio_on_retry_bounded_when_sent);
      g_test_add_func ("/MM/fm350gl/attach-set/next-strings", test_attach_next_strings);
  
 +    g_test_add_func ("/MM/fm350gl/register/cops-mode", test_cops_mode);
 +    g_test_add_func ("/MM/fm350gl/register/cops-mode-invalid", test_cops_mode_invalid);
++    g_test_add_func ("/MM/fm350gl/register/cops-mode-line-anchored", test_cops_mode_line_anchored);
++    g_test_add_func ("/MM/fm350gl/register/cops-mode-unreliable", test_cops_mode_unreliable);
 +    g_test_add_func ("/MM/fm350gl/register/skips-cops-when-automatic", test_register_skips_cops_when_automatic);
 +    g_test_add_func ("/MM/fm350gl/register/sends-cops-when-manual", test_register_sends_cops_when_manual);
 +    g_test_add_func ("/MM/fm350gl/register/sends-cops-when-read-fails", test_register_sends_cops_when_read_fails);
++    g_test_add_func ("/MM/fm350gl/register/flow-automatic-skips", test_register_flow_automatic_skips);
++    g_test_add_func ("/MM/fm350gl/register/flow-other-mode-chains", test_register_flow_other_mode_chains);
++    g_test_add_func ("/MM/fm350gl/register/flow-unreadable-chains", test_register_flow_unreadable_chains);
++    g_test_add_func ("/MM/fm350gl/register/flow-manual-operator", test_register_flow_manual_operator);
 +    g_test_add_func ("/MM/fm350gl/register/strings", test_register_strings);
 +
      return g_test_run ();
