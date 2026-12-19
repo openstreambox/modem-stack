@@ -10,6 +10,8 @@ REATTACH_PATCH_NAME="0005-fm350gl-cycle-the-radio-after-cme-5847-on-the-attach-c
 REATTACH_PATCH="$HERE/../ModemManager/debian/patches/$REATTACH_PATCH_NAME"
 ATTACH_SET_PATCH_NAME="0006-fm350gl-cycle-the-radio-after-the-attach-context-is-written-while-detached.patch"
 ATTACH_SET_PATCH="$HERE/../ModemManager/debian/patches/$ATTACH_SET_PATCH_NAME"
+REGISTER_PATCH_NAME="0007-fm350gl-skip-cops-0-when-already-automatic.patch"
+REGISTER_PATCH="$HERE/../ModemManager/debian/patches/$REGISTER_PATCH_NAME"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -146,6 +148,29 @@ for t in test_attach_set_never_under_a_bearer test_attach_set_only_on_the_attach
 	grep -Fq "$t);" "$ATTACH_SET_PATCH" || fail "attach-context patch lost its test $t"
 done
 
+grep -Fxq "$REGISTER_PATCH_NAME" "$SERIES" ||
+	fail 'series lost the skip of +COPS=0 when the FM350 already selects automatically'
+[ -f "$REGISTER_PATCH" ] || fail "missing $REGISTER_PATCH_NAME"
+register_line=$(grep -Fxn "$REGISTER_PATCH_NAME" "$SERIES" | cut -d: -f1)
+[ "$register_line" -gt "$attach_set_line" ] ||
+	fail "$REGISTER_PATCH_NAME must apply after $ATTACH_SET_PATCH_NAME"
+# Only a +COPS? read as mode 0 skips; a manual operator, any other mode and a failed read chain to the generic code.
+grep -Fq '+    iface->register_in_network = modem_3gpp_register_in_network;' "$REGISTER_PATCH" ||
+	fail 'FM350 plugin no longer overrides register_in_network'
+grep -Fq '+    return (mode == 0) ? MM_FM350GL_REGISTER_SKIP_COPS : MM_FM350GL_REGISTER_SEND_COPS;' "$REGISTER_PATCH" ||
+	fail 'FM350 register skips +COPS=0 for a mode other than automatic'
+grep -Fq '+    if (!cops_read_reply || !mm_fm350gl_parse_cops_mode (cops_read_reply, &mode, NULL))' "$REGISTER_PATCH" ||
+	fail 'FM350 register may skip +COPS=0 when +COPS? could not be read'
+grep -Fq '+        register_in_network_chain_parent (self, operator_id, task);' "$REGISTER_PATCH" ||
+	fail 'FM350 register no longer passes a manual operator to the generic +COPS=1'
+if grep -Eq '^\+.*"\+COPS=' "$REGISTER_PATCH"; then
+	fail 'FM350 register sends its own +COPS set command instead of the generic one'
+fi
+for t in test_register_skips_cops_when_automatic test_register_sends_cops_when_manual \
+	test_register_sends_cops_when_read_fails test_cops_mode_invalid; do
+	grep -Fq "$t);" "$REGISTER_PATCH" || fail "register patch lost its test $t"
+done
+
 printf 'PASS: FM350 patch preserves the hardware-required Z0 first-enable override\n'
 
 printf 'PASS: FM350 patch keeps the lenient +CGCONTRDP parser and its regression test\n'
@@ -155,3 +180,5 @@ printf 'PASS: series keeps the two-digit AcT registration fix, its replay and co
 printf 'PASS: series keeps the bounded radio cycle after CME 5847 on the attach context, and its tests\n'
 
 printf 'PASS: series keeps the radio cycle after the attach context is written while detached, and its tests\n'
+
+printf 'PASS: series keeps the skip of +COPS=0 when the module already selects automatically, and its tests\n'

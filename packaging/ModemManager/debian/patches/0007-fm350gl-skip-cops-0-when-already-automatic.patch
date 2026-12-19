@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paul Golmann <mail@pje-web.de>
+Date: Sat, 19 Dec 2026 07:00:00 +0100
+Subject: [PATCH] fm350gl: skip +COPS=0 when the module already selects
+ automatically
+
+Description: Skip +COPS=0 when the module already selects automatically
+ For an automatic registration the generic register_in_network sends
+ +COPS=0 with a 120 s timeout whenever the modem is not registered.
+ Simple.Connect runs it in its register step, so every connection attempt
+ on a detached FM350-GL sends one, NetworkManager's periodic reset of the
+ autoconnect retries included. The first +COPS=0 after a detach (a wrong
+ APN in the attach context, say) gets no reply until the 120 s timeout,
+ and everything queued behind it on the AT port waits: a profile store
+ that would fix the APN times out at the client, and the attach check of
+ 0006 never runs. The module is in automatic selection all along: +COPS?
+ reads mode 0 ("+COPS:0,255,"",0" while detached).
+ .
+ Now the plugin reads +COPS? first (5 s timeout). Mode 0: it returns
+ success without sending +COPS=0, and the generic code goes on with its
+ registration checks (+CREG?, +CGREG?, +CEREG? every 3 s up to the
+ caller's registration time), which leave the port free between short
+ queries. A manual operator, any other mode, and a +COPS? that fails or
+ can't be read keep the generic +COPS command. The mode is read with the
+ plugin's own parser because the generic one fails on the empty operator
+ of the detached reply.
+ .
+ Only a connection attempt's or a Register call's automatic registration
+ is affected. A Register call asking for automatic selection on a module
+ already in mode 0 no longer re-sends +COPS=0 either; the module keeps
+ searching on its own in that mode.
+ .
+ Not offered upstream yet.
+Author: Paul Golmann <mail@pje-web.de>
+Forwarded: no
+Last-Update: 2026-12-19
+
+See docs/adr/ADR-FM350-RNDIS-BEARER.md, section 2.7.
+---
+ .../fm350gl/mm-broadband-modem-fm350gl.c      | 110 ++++++++++++++++++
+ .../fm350gl/mm-modem-helpers-fm350gl.c        |  60 ++++++++++
+ .../fm350gl/mm-modem-helpers-fm350gl.h        |  27 +++++
+ .../tests/test-modem-helpers-fm350gl.c        |  82 +++++++++++++
+ 4 files changed, 279 insertions(+)
+
+diff --git a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+index cc94f35..37c34b0 100644
+--- a/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
++++ b/src/plugins/fm350gl/mm-broadband-modem-fm350gl.c
+@@ -23,13 +23,16 @@
+ #include "mm-modem-helpers-fm350gl.h"
+ 
+ static void iface_modem_init (MMIfaceModemInterface *iface);
++static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
+ static void iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface);
+ 
+ static MMIfaceModemInterface                   *iface_modem_parent;
++static MMIfaceModem3gppInterface               *iface_modem_3gpp_parent;
+ static MMIfaceModem3gppProfileManagerInterface *iface_modem_3gpp_profile_manager_parent;
+ 
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemFm350gl, mm_broadband_modem_fm350gl, MM_TYPE_BROADBAND_MODEM, 0,
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_PROFILE_MANAGER, iface_modem_3gpp_profile_manager_init))
+ 
+ static void
+@@ -1286,6 +1289,104 @@ mm_broadband_modem_fm350gl_new (const gchar  *device,
+                          NULL);
+ }
+ 
++/*****************************************************************************/
++/* Register in network (3GPP interface)
++ *
++ * Skip the generic +COPS=0 when +COPS? already reads automatic selection:
++ * the first one after a detach holds the AT port for its full 120 s
++ * timeout. See mm_fm350gl_register_decide(). */
++
++static gboolean
++modem_3gpp_register_in_network_finish (MMIfaceModem3gpp  *self,
++                                       GAsyncResult      *res,
++                                       GError           **error)
++{
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++parent_register_in_network_ready (MMIfaceModem3gpp *self,
++                                  GAsyncResult     *res,
++                                  GTask            *task)
++{
++    GError *error = NULL;
++
++    if (!iface_modem_3gpp_parent->register_in_network_finish (self, res, &error))
++        g_task_return_error (task, error);
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++register_in_network_chain_parent (MMIfaceModem3gpp *self,
++                                  const gchar      *operator_id,
++                                  GTask            *task)
++{
++    iface_modem_3gpp_parent->register_in_network (self,
++                                                  operator_id,
++                                                  g_task_get_cancellable (task),
++                                                  (GAsyncReadyCallback)parent_register_in_network_ready,
++                                                  task);
++}
++
++static void
++register_cops_read_ready (MMBaseModem  *self,
++                          GAsyncResult *res,
++                          GTask        *task)
++{
++    const gchar       *response;
++    g_autoptr(GError)  error = NULL;
++    MMFm350glRegister  decision;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (g_task_return_error_if_cancelled (task)) {
++        g_object_unref (task);
++        return;
++    }
++    if (!response)
++        mm_obj_dbg (self, "couldn't read the network selection mode: %s", error->message);
++
++    decision = mm_fm350gl_register_decide (NULL, response);
++    mm_obj_info (self, "automatic registration: %s (+COPS? %s)",
++                 mm_fm350gl_register_get_string (decision),
++                 response ? response : "unreadable");
++    if (decision == MM_FM350GL_REGISTER_SKIP_COPS) {
++        /* The generic registration checks follow, as after +COPS=0 */
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++    register_in_network_chain_parent (MM_IFACE_MODEM_3GPP (self), NULL, task);
++}
++
++static void
++modem_3gpp_register_in_network (MMIfaceModem3gpp    *self,
++                                const gchar         *operator_id,
++                                GCancellable        *cancellable,
++                                GAsyncReadyCallback  callback,
++                                gpointer             user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, cancellable, callback, user_data);
++
++    /* A manual operator: the generic +COPS=1 */
++    if (operator_id) {
++        register_in_network_chain_parent (self, operator_id, task);
++        return;
++    }
++
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+COPS?",
++                              5,
++                              FALSE,
++                              (GAsyncReadyCallback)register_cops_read_ready,
++                              task);
++}
++
++/*****************************************************************************/
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+@@ -1303,6 +1404,15 @@ iface_modem_init (MMIfaceModemInterface *iface)
+     iface->create_bearer_finish = create_bearer_finish;
+ }
+ 
++static void
++iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
++{
++    iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
++
++    iface->register_in_network = modem_3gpp_register_in_network;
++    iface->register_in_network_finish = modem_3gpp_register_in_network_finish;
++}
++
+ static void
+ iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface)
+ {
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+index 220b45f..dc49cfb 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.c
+@@ -711,3 +711,63 @@ mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next)
+         g_assert_not_reached ();
+     }
+ }
++
++gboolean
++mm_fm350gl_parse_cops_mode (const gchar  *reply,
++                            guint        *out_mode,
++                            GError      **error)
++{
++    const gchar *p;
++    gchar       *end = NULL;
++    guint64      mode;
++
++    p = reply ? strstr (reply, "+COPS:") : NULL;
++    if (!p) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no +COPS: in the reply");
++        return FALSE;
++    }
++    p += strlen ("+COPS:");
++    while (*p == ' ')
++        p++;
++    if (!g_ascii_isdigit (*p)) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no +COPS mode in the reply");
++        return FALSE;
++    }
++    mode = g_ascii_strtoull (p, &end, 10);
++    while (end && *end == ' ')
++        end++;
++    /* 27.007 modes 0 to 4; the mode ends at a comma or at the end of its line */
++    if (mode > 4 || (end && *end != '\0' && *end != ',' && *end != '\r' && *end != '\n')) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "unexpected +COPS mode in the reply");
++        return FALSE;
++    }
++    *out_mode = (guint) mode;
++    return TRUE;
++}
++
++MMFm350glRegister
++mm_fm350gl_register_decide (const gchar *operator_id,
++                            const gchar *cops_read_reply)
++{
++    guint mode = 0;
++
++    /* A manual operator always goes to the generic +COPS=1 */
++    if (operator_id)
++        return MM_FM350GL_REGISTER_SEND_COPS;
++    if (!cops_read_reply || !mm_fm350gl_parse_cops_mode (cops_read_reply, &mode, NULL))
++        return MM_FM350GL_REGISTER_SEND_COPS;
++    return (mode == 0) ? MM_FM350GL_REGISTER_SKIP_COPS : MM_FM350GL_REGISTER_SEND_COPS;
++}
++
++const gchar *
++mm_fm350gl_register_get_string (MMFm350glRegister decision)
++{
++    switch (decision) {
++    case MM_FM350GL_REGISTER_SEND_COPS:
++        return "send +COPS";
++    case MM_FM350GL_REGISTER_SKIP_COPS:
++        return "already automatic, skip +COPS=0";
++    default:
++        return "unknown";
++    }
++}
+diff --git a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+index 8a2e161..b10e297 100644
+--- a/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
++++ b/src/plugins/fm350gl/mm-modem-helpers-fm350gl.h
+@@ -186,4 +186,31 @@ MMFm350glAttachNext        mm_fm350gl_attach_next         (MMFm350glAttachEvent
+                                                            guint                radio_on_tries);
+ const gchar               *mm_fm350gl_attach_next_get_string (MMFm350glAttachNext next);
+ 
++/* Network registration: Simple.Connect's register step.
++ *
++ * For an automatic registration the generic code sends +COPS=0 with a 120 s
++ * timeout whenever the modem isn't registered. On the FM350 the first
++ * +COPS=0 after a detach (a wrong APN on the attach context, say) gives no
++ * reply until that timeout, and every AT command behind it on the port
++ * waits, a profile store included. The module is already in automatic
++ * selection then (+COPS? reads mode 0), so the plugin skips the +COPS=0 and
++ * the generic registration checks follow as usual. A manual operator, any
++ * other mode and an unreadable +COPS? keep the generic +COPS command.
++ * Bench-measured on 81600.0000.00.29.22.19. */
++typedef enum {
++    MM_FM350GL_REGISTER_SEND_COPS, /* chain to the generic register_in_network */
++    MM_FM350GL_REGISTER_SKIP_COPS, /* +COPS? read automatic: no +COPS=0 */
++} MMFm350glRegister;
++
++/* <mode> of a +COPS? reply; the other fields may be missing or empty
++ * ("+COPS: 0", "+COPS:0,255,\"\",0"). */
++gboolean                   mm_fm350gl_parse_cops_mode      (const gchar  *reply,
++                                                            guint        *out_mode,
++                                                            GError      **error);
++/* operator_id as given to register_in_network (NULL for automatic);
++ * cops_read_reply NULL when +COPS? failed. */
++MMFm350glRegister          mm_fm350gl_register_decide      (const gchar  *operator_id,
++                                                            const gchar  *cops_read_reply);
++const gchar               *mm_fm350gl_register_get_string  (MMFm350glRegister decision);
++
+ #endif /* MM_MODEM_HELPERS_FM350GL_H */
+diff --git a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+index 39f64a1..f69048f 100644
+--- a/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
++++ b/src/plugins/fm350gl/tests/test-modem-helpers-fm350gl.c
+@@ -672,6 +672,81 @@ test_attach_next_strings (void)
+         g_assert_nonnull (mm_fm350gl_attach_next_get_string ((MMFm350glAttachNext) i));
+ }
+ 
++
++static void
++test_cops_mode (void)
++{
++    guint             mode = 9;
++    g_autoptr(GError) error = NULL;
++
++    /* As the FM350 answers while detached and while registered */
++    g_assert_true (mm_fm350gl_parse_cops_mode ("\r\n+COPS:0,255,\"\",0\r\n", &mode, &error));
++    g_assert_no_error (error);
++    g_assert_cmpuint (mode, ==, 0);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("+COPS:0,2,\"26201\",13", &mode, &error));
++    g_assert_cmpuint (mode, ==, 0);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("+COPS: 1,2,\"26201\",7", &mode, &error));
++    g_assert_cmpuint (mode, ==, 1);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("+COPS: 2", &mode, &error));
++    g_assert_cmpuint (mode, ==, 2);
++    g_assert_true (mm_fm350gl_parse_cops_mode ("+COPS: 0\r\n", &mode, &error));
++    g_assert_cmpuint (mode, ==, 0);
++}
++
++static void
++test_cops_mode_invalid (void)
++{
++    const gchar *bad[] = { NULL, "", "OK", "+COPS:", "+COPS: x", "+COPS: 5", "+COPS: 0x", "+COPS: 10,2", "+CREG: 0,1" };
++    guint        i;
++
++    for (i = 0; i < G_N_ELEMENTS (bad); i++) {
++        guint             mode = 0;
++        g_autoptr(GError) error = NULL;
++
++        g_assert_false (mm_fm350gl_parse_cops_mode (bad[i], &mode, &error));
++        g_assert_nonnull (error);
++    }
++}
++
++static void
++test_register_skips_cops_when_automatic (void)
++{
++    /* The reply seen before every 120 s +COPS=0 on the bench */
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "\r\n+COPS:0,255,\"\",0\r\n"), ==, MM_FM350GL_REGISTER_SKIP_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: 0"), ==, MM_FM350GL_REGISTER_SKIP_COPS);
++}
++
++static void
++test_register_sends_cops_when_manual (void)
++{
++    /* Manual or deregistered mode: the generic +COPS=0 puts it back to automatic */
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: 1,2,\"26201\",7"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: 2"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: 4,2,\"26201\",7"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    /* A manual operator is never skipped, whatever the mode */
++    g_assert_cmpint (mm_fm350gl_register_decide ("26201", "+COPS: 0,2,\"26201\",7"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide ("26201", NULL), ==, MM_FM350GL_REGISTER_SEND_COPS);
++}
++
++static void
++test_register_sends_cops_when_read_fails (void)
++{
++    /* +COPS? failed or timed out */
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, NULL), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    /* Answered, but not a mode we can read */
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, ""), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "OK"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++    g_assert_cmpint (mm_fm350gl_register_decide (NULL, "+COPS: x"), ==, MM_FM350GL_REGISTER_SEND_COPS);
++}
++
++static void
++test_register_strings (void)
++{
++    g_assert_cmpstr (mm_fm350gl_register_get_string (MM_FM350GL_REGISTER_SEND_COPS), ==, "send +COPS");
++    g_assert_cmpstr (mm_fm350gl_register_get_string (MM_FM350GL_REGISTER_SKIP_COPS), ==, "already automatic, skip +COPS=0");
++}
++
++/*****************************************************************************/
+ int
+ main (int argc, char **argv)
+ {
+@@ -719,5 +794,12 @@ main (int argc, char **argv)
+     g_test_add_func ("/MM/fm350gl/attach-set/radio-on-retry-bounded-when-sent", test_attach_radio_on_retry_bounded_when_sent);
+     g_test_add_func ("/MM/fm350gl/attach-set/next-strings", test_attach_next_strings);
+ 
++    g_test_add_func ("/MM/fm350gl/register/cops-mode", test_cops_mode);
++    g_test_add_func ("/MM/fm350gl/register/cops-mode-invalid", test_cops_mode_invalid);
++    g_test_add_func ("/MM/fm350gl/register/skips-cops-when-automatic", test_register_skips_cops_when_automatic);
++    g_test_add_func ("/MM/fm350gl/register/sends-cops-when-manual", test_register_sends_cops_when_manual);
++    g_test_add_func ("/MM/fm350gl/register/sends-cops-when-read-fails", test_register_sends_cops_when_read_fails);
++    g_test_add_func ("/MM/fm350gl/register/strings", test_register_strings);
++
+     return g_test_run ();
+ }

@@ -359,6 +359,49 @@ right before `+CFUN=4`, the three error tags and that the cycle is never a modul
 
 Not measured yet: a build with this patch on hardware.
 
+### 2.7 Follow-up: the registration step's `+COPS=0` holds the port for 120 s (2026-12-19)
+
+With section 2.6 in place, a profile store that reaches the module recovers a wrong APN
+within seconds. It fails when it queues behind the registration step of a connection
+attempt. Measured on the same unit (firmware `81600.0000.00.29.22.19`, patches
+`0001`–`0006`):
+
+- NetworkManager retries a failed modem connection in a burst, then resets the device's
+  autoconnect retries 300 s after the burst's last failure and starts a new attempt
+  (three samples, within 0.5 s of the prediction). Simple.Connect's register step then calls
+  `register_in_network`. The module is detached, so the generic "already registered"
+  shortcut doesn't apply, and the generic code sends `+COPS=0` with a 120 s timeout.
+- `+COPS?` right before it read `+COPS:0,255,"",0`: the module was already in automatic
+  selection. The first `+COPS=0` after the detach got no reply until the timeout (119.8 to
+  120.7 s, five samples). A profile store that arrived during it waited on the AT port, its
+  client timed out, and the host application restarted the module; data came back about
+  231 s after the store instead of about 6 s.
+- Later `+COPS=0` on the same module session answered `+CME ERROR: 100` after about 21 s.
+
+So the plugin overrides `register_in_network`:
+
+- Automatic registration (no operator id): read `+COPS?` (5 s timeout). Mode 0: return
+  success without sending `+COPS=0`. The generic code then runs its registration checks
+  (`+CREG?`, `+CGREG?`, `+CEREG?` every 3 s until registered or until the caller's
+  registration time ends), short queries that leave the port free between them, so a
+  profile store and section 2.6's check get through.
+- A manual operator, a mode other than 0, and a `+COPS?` that fails or can't be read: the
+  generic `+COPS` command, as before.
+- The mode is read with the plugin's own parser: the generic `+COPS?` parser fails on the
+  empty operator of the detached reply.
+
+A connection attempt with a wrong APN in the attach context still fails, now by the
+registration check's timeout instead of a held port. A `Register` call for automatic
+selection on a module already in mode 0 no longer re-sends `+COPS=0`; the module keeps
+searching on its own in that mode, and 27.007 doesn't require the repeat.
+
+Tests in `src/plugins/fm350gl/tests/` cover the mode parse (the detached and registered
+replies, bare `+COPS: <mode>`, invalid replies) and the decision: automatic skips; manual,
+deregistered and a manual operator send; a failed or unreadable read sends.
+`test-fm350-patch-contract.sh` guards the series order, the override, that only mode 0
+skips, that a failed read and a manual operator chain to the generic code, and that the
+plugin sends no `+COPS` set command of its own.
+
 ---
 
 ## 3. Upstream 1.24 does not cover this device (POLICY §1.1 — "why a rebuild cannot")
