@@ -18,12 +18,13 @@ Description: Skip +COPS=0 when the module already selects automatically
  .
  Now the plugin reads +COPS? first (5 s timeout). Mode 0: it returns
  success without sending +COPS=0, and the generic code goes on with its
- registration checks (+CREG?, +CGREG?, +CEREG? every 3 s up to the
- caller's registration time), which leave the port free between short
- queries. A manual operator, any other mode, and a +COPS? that fails or
- can't be read keep the generic +COPS command. The mode is read with the
- plugin's own parser because the generic one fails on the empty operator
- of the detached reply.
+ registration checks (+CREG?, +CGREG?, +CEREG? every 3 s until
+ registered, denied, a failed check or the caller's registration time),
+ which leave the port free between short queries. A manual operator, any
+ other mode, and a +COPS? that fails or can't be read keep the generic
+ +COPS command. The mode is read with the plugin's own parser, which also
+ accepts a bare +COPS: <mode> reply; the generic one requires the format
+ and operator fields.
  .
  Only a connection attempt's or a Register call's automatic registration
  is affected. A Register call asking for automatic selection on a module

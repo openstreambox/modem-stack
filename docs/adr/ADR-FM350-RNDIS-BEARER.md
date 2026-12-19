@@ -382,18 +382,24 @@ So the plugin overrides `register_in_network`:
 
 - Automatic registration (no operator id): read `+COPS?` (5 s timeout). Mode 0: return
   success without sending `+COPS=0`. The generic code then runs its registration checks
-  (`+CREG?`, `+CGREG?`, `+CEREG?` every 3 s until registered or until the caller's
-  registration time ends), short queries that leave the port free between them, so a
+  (`+CREG?`, `+CGREG?`, `+CEREG?` every 3 s until registered, until a check fails or reports
+  a denied registration, or until the caller's registration time ends), short queries that leave the port free between them, so a
   profile store and section 2.6's check get through.
 - A manual operator, a mode other than 0, and a `+COPS?` that fails or can't be read: the
   generic `+COPS` command, as before.
-- The mode is read with the plugin's own parser: the generic `+COPS?` parser fails on the
-  empty operator of the detached reply.
+- The mode is read with the plugin's own parser, which accepts a bare `+COPS: <mode>`
+  reply as well as the full one; the generic `+COPS?` parser requires the format and
+  operator fields.
 
 A connection attempt with a wrong APN in the attach context still fails, now by the
 registration check's timeout instead of a held port. A `Register` call for automatic
 selection on a module already in mode 0 no longer re-sends `+COPS=0`; the module keeps
-searching on its own in that mode, and 27.007 doesn't require the repeat.
+searching on its own in that mode, and 27.007 doesn't require the repeat. Skipping also
+reaches the generic registration checks sooner, so an existing core gap applies earlier: a
+manual `Register` issued while those checks poll for an earlier Simple.Connect cancels a
+plugin task that has already completed, and the core's polling doesn't watch that
+cancellable, so the superseded connect can see the manual registration as its own success.
+The override doesn't change that path; a fix belongs in the core.
 
 Tests in `src/plugins/fm350gl/tests/` cover the mode parse (the detached and registered
 replies, bare `+COPS: <mode>`, invalid replies) and the decision: automatic skips; manual,
@@ -401,6 +407,14 @@ deregistered and a manual operator send; a failed or unreadable read sends.
 `test-fm350-patch-contract.sh` guards the series order, the override, that only mode 0
 skips, that a failed read and a manual operator chain to the generic code, and that the
 plugin sends no `+COPS` set command of its own.
+
+Measured with patches `0001`–`0007` on the same unit: on the NetworkManager reset
+attempt (twice, the attempt within 0.2 s of the prediction) the plugin read
+`+COPS:0,255,"",0`, logged the skip and sent no `+COPS=0`; a profile store 12 s later
+reached the module within 2.2 s, and data came back 6.9 s and 4.8 s after the store,
+against about 231 s without the patch. A store before the reset (module registered, the
+generic shortcut applies, no `+COPS?` read) and a store of an APN set outside the host
+application both had data within 9 s.
 
 ---
 
