@@ -1,0 +1,74 @@
+Description: policy: keep retrying a Wi-Fi network that was joined before
+ When a 4-way handshake breaks off, the device cannot tell a wrong
+ password from a lost frame. It asks for new secrets, and without a
+ secret agent the activation fails with "no-secrets". The policy then
+ blocks the profile from autoconnect until a secret agent registers, the
+ profile is changed or somebody activates it. A device without a desktop
+ session never gets there on its own: one handshake lost at the edge of
+ the range, or an access point that does not answer for a while, and the
+ network is not joined again however good the signal gets.
+ .
+ A profile that connected before and still has its password did not fail
+ for lack of a secret. Count such a failure as one of the ordinary
+ autoconnect tries instead. By default that is four tries, a pause of 300
+ seconds, and the tries again, as for every other reason to fail. A
+ password that was really changed on the access point costs those tries,
+ then the next profile has its turn.
+ .
+ The block stays for a password that never worked, for a profile without
+ a stored password, and for 802.1X accounts and SIM PINs, where trying a
+ wrong secret again can lock the account or the card.
+ .
+ Written for upstream NetworkManager (main), not offered yet.
+Author: Paul Golmann <mail@pje-web.de>
+Origin: other
+Forwarded: no
+Last-Update: 2026-12-24
+---
+ src/core/nm-policy.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/core/nm-policy.c b/src/core/nm-policy.c
+index 33073e4..80d364b 100644
+--- a/src/core/nm-policy.c
++++ b/src/core/nm-policy.c
+@@ -2145,6 +2145,28 @@ activate_secondary_connections(NMPolicy *self, NMConnection *connection, NMDevic
+     return success;
+ }
+ 
++/* A Wi-Fi network that was joined before with the password still stored does not fail for lack of
++ * it: at the edge of the range a 4-way handshake that breaks off looks like a wrong password.
++ * SIM PINs and 802.1X accounts are left out, trying a wrong one again can lock them. */
++static gboolean
++_connection_has_proven_wifi_password(NMSettingsConnection *sett_conn)
++{
++    NMConnection *connection = nm_settings_connection_get_connection(sett_conn);
++    guint64       timestamp  = 0;
++
++    if (!nm_connection_is_type(connection, NM_SETTING_WIRELESS_SETTING_NAME)
++        || nm_connection_get_setting_802_1x(connection)
++        || nm_connection_need_secrets(connection, NULL))
++        return FALSE;
++
++    /* Zero: tried and failed, never connected (see NM_DEVICE_STATE_FAILED in nm-device.c). The
++     * profile itself can still know of a success when the timestamps file was lost. */
++    nm_settings_connection_get_timestamp(sett_conn, &timestamp);
++    return timestamp != 0
++           || nm_setting_connection_get_timestamp(nm_connection_get_setting_connection(connection))
++                  != 0;
++}
++
+ static void
+ device_state_changed(NMDevice           *device,
+                      NMDeviceState       new_state,
+@@ -2208,6 +2230,10 @@ device_state_changed(NMDevice           *device,
+                  * That can happen when nm_settings_connection_get_secrets() fails early without actually
+                  * consulting any agents.
+                  */
++                if (_connection_has_proven_wifi_password(sett_conn)) {
++                    /* use up one of the ordinary tries, which come back after a pause */
++                    break;
++                }
+                 con_v = nm_settings_connection_get_last_secret_agent_version_id(sett_conn);
+                 if (con_v == 0 || con_v == nm_agent_manager_get_agent_version_id(priv->agent_mgr)) {
+                     _LOGD(LOGD_DEVICE,

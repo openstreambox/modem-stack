@@ -1,0 +1,29 @@
+Description: libnm-core: allow connecting to SAE networks with key-mgmt=wpa-psk
+ A profile with key-mgmt=wpa-psk also offers SAE to the supplicant, so a
+ manual activation on a WPA3-only access point works. The check that
+ autoconnect uses to match a profile with an access point did not know
+ that, and such a network was joined once and never again on its own.
+Author: Beniamino Galvani <bgalvani@redhat.com>
+Origin: backport, https://gitlab.freedesktop.org/NetworkManager/NetworkManager/-/commit/6b56139cf8a5fbdffbad6d22b48a9c8a42ffe5bf
+Applied-Upstream: 1.58.2, https://gitlab.freedesktop.org/NetworkManager/NetworkManager/-/commit/6b56139cf8a5fbdffbad6d22b48a9c8a42ffe5bf
+Forwarded: not-needed
+Last-Update: 2026-12-24
+---
+ src/libnm-core-impl/nm-setting-wireless.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/libnm-core-impl/nm-setting-wireless.c b/src/libnm-core-impl/nm-setting-wireless.c
+index 3b4ff88..249f930 100644
+--- a/src/libnm-core-impl/nm-setting-wireless.c
++++ b/src/libnm-core-impl/nm-setting-wireless.c
+@@ -245,7 +245,9 @@ nm_setting_wireless_ap_security_compatible(NMSettingWireless         *s_wireless
+         || !strcmp(key_mgmt, "owe")) {
+         if (!strcmp(key_mgmt, "wpa-psk")) {
+             if (!(ap_wpa & NM_802_11_AP_SEC_KEY_MGMT_PSK)
+-                && !(ap_rsn & NM_802_11_AP_SEC_KEY_MGMT_PSK))
++                && !(ap_rsn & NM_802_11_AP_SEC_KEY_MGMT_PSK)
++                /* key-mgmt=wpa-psk allows connecting to SAE networks */
++                && !(ap_rsn & NM_802_11_AP_SEC_KEY_MGMT_SAE))
+                 return FALSE;
+         } else if (!strcmp(key_mgmt, "wpa-eap")) {
+             if (!(ap_wpa & NM_802_11_AP_SEC_KEY_MGMT_802_1X)

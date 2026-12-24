@@ -82,6 +82,21 @@ behaviour, at which point the sources return to stock or are dropped from the re
 Rebuild a newer Debian security revision within 72 hours of its publication. The freshness
 watch checks the trixie suites daily to leave time for pin verification, review and rebuild.
 
+**Fork release-line waiver, Wi-Fi rejoin, 2026-12-24.** The network-manager series also carries
+`0005-policy-keep-retrying-a-wifi-network-that-was-joined-before.patch` and the backport
+`0006-libnm-core-let-a-wpa-psk-profile-match-a-wpa3-only-access-point.patch` (upstream 1.58.2).
+It is a fifth, separate waiver of §1, held by the openstreambox fork and limited to its release
+line, on the same terms as the Wi-Fi BSSID waiver. Requirement 1: without a secret agent,
+NetworkManager takes one broken handshake for a missing password and never joins that network
+again on its own, and it never joins a WPA3-only network again on its own when the profile says
+`wpa-psk`; a rebuild without the patches cannot change either. The first patch counts the failure
+as an ordinary autoconnect try when the profile connected before and still has its password;
+802.1X accounts, SIM PINs and passwords that never worked stay blocked. Requirement 2 is
+**not met** for `0005` (not offered upstream yet; the patch records `Forwarded: no`) and does not
+apply to `0006`. Requirement 3 is an independent review, with the fork owner's merge into the
+release line as the sign-off. `0005` is retired when upstream NetworkManager stops blocking such
+a profile, `0006` with the first pinned NetworkManager that contains it.
+
 ## 2. Upstream-contribution-first
 
 For anything that is genuinely a modem-support improvement — udev rules, ModemManager

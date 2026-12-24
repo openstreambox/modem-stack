@@ -3,3 +3,5 @@ Force-online-state-with-unmanaged-devices.patch
 0002-wifi-use-gint64-for-the-last-seen-timestamp.patch
 0003-supplicant-add-calls-to-set-the-network-bssid-and-to-roam.patch
 0004-wifi-allow-reapplying-the-bssid-on-an-activated-station.patch
+0005-policy-keep-retrying-a-wifi-network-that-was-joined-before.patch
+0006-libnm-core-let-a-wpa-psk-profile-match-a-wpa3-only-access-point.patch

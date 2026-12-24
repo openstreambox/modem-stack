@@ -4,7 +4,7 @@ Trixie rebuilds of the ModemManager stack — **packaging only, not a fork**. li
 libqmi, and libqrtr-glib remain source-unmodified; ModemManager carries one owner-approved,
 three-patch BELABOX-derived FM350-GL series (see `POLICY.md` and
 [`ADR-FM350-RNDIS-BEARER.md`](../docs/adr/ADR-FM350-RNDIS-BEARER.md)). The openstreambox release
-line also rebuilds trixie's own NetworkManager and wpa_supplicant, each with a Wi-Fi BSSID
+line also rebuilds trixie's own NetworkManager and wpa_supplicant, each with a Wi-Fi
 patch series ([Wi-Fi sources](#wi-fi-sources-network-manager-and-wpa)). Bench devices install
 the resulting `.deb`s from CI artifacts; nothing is published to `apt.ceralive.tv` yet — apt
 publication is part of Phase B adoption, authorized from the `v1.0.0` release tag forward
