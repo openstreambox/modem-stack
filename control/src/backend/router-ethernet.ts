@@ -50,6 +50,7 @@ export function classifyRouterProbeFailure(error: unknown): RouterProbeFailureKi
 
 /** The host used for the basic egress-health probe (public DNS anycast). */
 const EGRESS_PROBE_HOST = '1.1.1.1';
+const EGRESS_PROBE_HOST_V6 = '2606:4700:4700::1111';
 const DEFAULT_SUBPROCESS_TIMEOUT_MS = 5_000;
 
 function bounded<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
@@ -101,13 +102,17 @@ async function defaultResolveGateway(
 	ifname: DeviceIfname,
 	timeoutMs: number,
 ): Promise<string | undefined> {
-	// `ip -o route show default dev <ifname>` → "default via 192.168.8.1 dev <ifname> …".
-	const out = await spawnOutput(
-		['ip', '-o', 'route', 'show', 'default', 'dev', String(ifname)],
-		timeoutMs,
-	);
-	const match = out.match(/default via (\S+)/);
-	return match?.[1];
+	// `ip -4 -o route show default dev <ifname>` → "default via 192.168.8.1 dev <ifname> …".
+	// IPv6 second: a router behind an IPv6-only network may hand out nothing else.
+	for (const family of ['-4', '-6']) {
+		const out = await spawnOutput(
+			['ip', family, '-o', 'route', 'show', 'default', 'dev', String(ifname)],
+			timeoutMs,
+		);
+		const gateway = out.match(/default via (\S+)/)?.[1];
+		if (gateway !== undefined) return gateway;
+	}
+	return undefined;
 }
 
 function defaultPing(host: string, ifname: DeviceIfname, timeoutMs: number): Promise<boolean> {
@@ -129,7 +134,8 @@ export function createRouterEthernetProbe(deps: RouterEthernetProbeDeps = {}): R
 		deps.resolveGateway ?? ((ifname: DeviceIfname) => defaultResolveGateway(ifname, timeoutMs));
 	const ping =
 		deps.ping ?? ((host: string, ifname: DeviceIfname) => defaultPing(host, ifname, timeoutMs));
-	const probeHost = deps.probeHost ?? EGRESS_PROBE_HOST;
+	const probeHostFor = (gateway: string): string =>
+		deps.probeHost ?? (gateway.includes(':') ? EGRESS_PROBE_HOST_V6 : EGRESS_PROBE_HOST);
 
 	async function probePresence(ifname: DeviceIfname): Promise<RouterPresence> {
 		return (await bounded(checkLinkUp(ifname), timeoutMs).catch(() => false))
@@ -154,8 +160,9 @@ export function createRouterEthernetProbe(deps: RouterEthernetProbeDeps = {}): R
 				return false;
 			}));
 		const egressHealthy =
+			gateway !== undefined &&
 			gatewayReachable &&
-			(await bounded(ping(probeHost, ifname), timeoutMs).catch((error: unknown) => {
+			(await bounded(ping(probeHostFor(gateway), ifname), timeoutMs).catch((error: unknown) => {
 				failureKinds.push(classifyRouterProbeFailure(error));
 				return false;
 			}));
