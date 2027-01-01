@@ -5,6 +5,8 @@
 export type { BusAddress } from './bus-session';
 export {
 	BEARER_IFACE,
+	type BearerIpSpec,
+	type BearerSpec,
 	BUS_NAME,
 	bearerPath,
 	type EncodeVariant,

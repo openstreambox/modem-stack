@@ -79,6 +79,27 @@ export interface SimSpec {
 	readonly esimStatus?: number;
 }
 
+/** One IP leg of a granted bearer. */
+export interface BearerIpSpec {
+	/** MMBearerIpMethod: 1 ppp, 2 static, 3 dhcp (SLAAC on IPv6). */
+	readonly method: number;
+	readonly address?: string;
+	readonly prefix?: number;
+	readonly gateway?: string;
+	readonly dns1?: string;
+	readonly dns2?: string;
+	readonly mtu?: number;
+}
+
+/** A connected bearer. A family the network refused is served as `method: 0`, as MM does. */
+export interface BearerSpec {
+	readonly interface: string;
+	/** MMBearerIpFamily that was REQUESTED: 1 ipv4, 2 ipv6, 4 ipv4v6. */
+	readonly ipType: number;
+	readonly ip4?: BearerIpSpec;
+	readonly ip6?: BearerIpSpec;
+}
+
 /** One modem, with separate `Modem` + `Modem3gpp` interfaces and a bearer tripwire. */
 export interface ModemSpec {
 	/** Modem index → `/org/freedesktop/ModemManager1/Modem/<index>`. */
@@ -104,6 +125,8 @@ export interface ModemSpec {
 	readonly primarySimSlot?: number;
 	/** The bearer index → `/org/freedesktop/ModemManager1/Bearer/<index>`. */
 	readonly bearerIndex?: number;
+	/** The granted bearer; absent means one that is present but not connected. */
+	readonly bearer?: BearerSpec;
 	/** Whether this modem exposes the `Modem.Signal` interface (default true). */
 	readonly hasSignal?: boolean;
 	/**
@@ -247,12 +270,21 @@ export function ussdProps(spec: ModemSpec): readonly PropEntry[] {
 	return [['State', ['u', spec.ussd?.state ?? 1]]];
 }
 
+const bearerIpProps = (ip: BearerIpSpec | undefined): readonly PropEntry[] =>
+	Object.entries(ip ?? { method: 0 }).map(([key, value]) => [
+		key,
+		[typeof value === 'number' ? 'u' : 's', value],
+	]);
+
 /** A bearer object's property set — observable, but every connect method throws. */
-export function bearerProps(): readonly PropEntry[] {
+export function bearerProps(bearer?: BearerSpec): readonly PropEntry[] {
 	return [
-		['Connected', ['b', false]],
+		['Connected', ['b', bearer !== undefined]],
 		['Suspended', ['b', false]],
-		['Interface', ['s', '']],
+		['Interface', ['s', bearer?.interface ?? '']],
+		['Ip4Config', ['a{sv}', bearerIpProps(bearer?.ip4)]],
+		['Ip6Config', ['a{sv}', bearerIpProps(bearer?.ip6)]],
+		['Properties', ['a{sv}', bearer === undefined ? [] : [['ip-type', ['u', bearer.ipType]]]]],
 	];
 }
 
@@ -279,7 +311,7 @@ export function simObject(sim: SimSpec): ManagedObject {
 
 /** The managed object for a bearer — observable in the tree, tripwired on connect. */
 export function bearerObject(spec: ModemSpec): ManagedObject {
-	return [bearerPath(modemBearerIndex(spec)), [[BEARER_IFACE, bearerProps()]]];
+	return [bearerPath(modemBearerIndex(spec)), [[BEARER_IFACE, bearerProps(spec.bearer)]]];
 }
 
 /** Every managed object a modem contributes: the modem, its SIMs, and its bearer. */

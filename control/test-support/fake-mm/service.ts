@@ -16,7 +16,11 @@
 import { type BusAddress, BusSession, pickAddress } from './bus-session';
 import { type HandlerContext, registerModemHandlers, registerRoot } from './handlers';
 import {
+	BEARER_IFACE,
+	type BearerSpec,
 	BUS_NAME,
+	bearerObject,
+	bearerPath,
 	type MmShape,
 	MODEM_IFACE,
 	type ModemSpec,
@@ -163,6 +167,21 @@ export class FakeModemManager {
 		emitInterfacesAdded(this.#session, simObject(newSim));
 		// The modem's `Sim` path changed — MM invalidates it so the client re-reads.
 		emitPropertiesChanged(this.#session, modemPath(modemIndex), MODEM_IFACE, [], ['Sim']);
+	}
+
+	/** A new grant: the old bearer object goes, the new one appears, `Bearers` changes. */
+	replaceBearer(modemIndex: number, bearerIndex: number, bearer: BearerSpec): void {
+		const spec = this.#specs.get(modemIndex);
+		if (spec === undefined) {
+			return;
+		}
+		const next: ModemSpec = { ...spec, bearerIndex, bearer };
+		this.#specs.set(modemIndex, next);
+		registerModemHandlers(this.#session, next, this.#ctx);
+		const old = bearerPath(spec.bearerIndex ?? spec.index);
+		emitInterfacesRemoved(this.#session, old, [BEARER_IFACE]);
+		emitInterfacesAdded(this.#session, bearerObject(next));
+		emitPropertiesChanged(this.#session, modemPath(modemIndex), MODEM_IFACE, [], ['Bearers']);
 	}
 
 	/** Configure what `Modem3gpp.Scan` returns for a modem. */
