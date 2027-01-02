@@ -9,9 +9,11 @@ import {
 	markRecovered,
 	type RecoveryBudget,
 	type RecoveryBudgetState,
+	recordRecovery,
+	settleRecovery,
 } from './recovery-budget';
 
-const budget: RecoveryBudget = { maxAttempts: 2, cooldownMs: 1000 };
+const budget: RecoveryBudget = { maxAttempts: 2, cooldownMs: 1000, stabilityWindowMs: 10_000 };
 
 describe('beginAttempt — budget / cooldown / loop-stop', () => {
 	test('a fresh modem proceeds and increments attempts', () => {
@@ -60,5 +62,50 @@ describe('beginAttempt — budget / cooldown / loop-stop', () => {
 		const reset = markRecovered();
 		expect(reset.attempts).toBe(0);
 		expect(reset.degraded).toBe(false);
+	});
+
+	test('recordRecovery keeps attempts during stabilityWindowMs so flapping still trips loop-stop', () => {
+		const a1 = beginAttempt(INITIAL_BUDGET_STATE, budget, epochMillis(0));
+		expect(a1.kind).toBe('proceed');
+		const r1 = recordRecovery(a1.state, budget, epochMillis(0));
+		expect(r1.attempts).toBe(1);
+		expect(r1.recoveredAt).toBe(epochMillis(0));
+
+		// Breaks again after cooldown but before stabilityWindowMs elapses.
+		const a2 = beginAttempt(r1, budget, epochMillis(2000));
+		expect(a2.kind).toBe('proceed');
+		expect(a2.state.attempts).toBe(2);
+		const r2 = recordRecovery(a2.state, budget, epochMillis(2000));
+
+		// Breaks a third time before stabilityWindowMs elapses → loop-stop latches degraded.
+		const a3 = beginAttempt(r2, budget, epochMillis(4000));
+		expect(a3.kind).toBe('loop-stop');
+		expect(a3.state.degraded).toBe(true);
+	});
+
+	test('settleRecovery clears attempts once stabilityWindowMs elapses, never when degraded', () => {
+		const a1 = beginAttempt(INITIAL_BUDGET_STATE, budget, epochMillis(100));
+		const r1 = recordRecovery(a1.state, budget, epochMillis(100));
+		expect(settleRecovery(r1, budget, epochMillis(10_099))).toEqual(r1);
+		expect(settleRecovery(r1, budget, epochMillis(10_100))).toEqual(INITIAL_BUDGET_STATE);
+
+		// A fresh fault after stabilityWindowMs starts from attempts=1 again.
+		const later = beginAttempt(r1, budget, epochMillis(10_100));
+		expect(later.kind).toBe('proceed');
+		expect(later.state.attempts).toBe(1);
+
+		// Degraded latch never auto-settles.
+		const degraded: RecoveryBudgetState = {
+			attempts: 2,
+			degraded: true,
+			recoveredAt: epochMillis(0),
+		};
+		expect(settleRecovery(degraded, budget, epochMillis(999_999))).toEqual(degraded);
+	});
+
+	test('stabilityWindowMs: 0 clears attempts immediately on recordRecovery', () => {
+		const immediate: RecoveryBudget = { maxAttempts: 2, cooldownMs: 1000, stabilityWindowMs: 0 };
+		const a1 = beginAttempt(INITIAL_BUDGET_STATE, immediate, epochMillis(0));
+		expect(recordRecovery(a1.state, immediate, epochMillis(0))).toEqual(INITIAL_BUDGET_STATE);
 	});
 });

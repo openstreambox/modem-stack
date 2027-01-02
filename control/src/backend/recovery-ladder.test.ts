@@ -145,22 +145,78 @@ describe('RecoveryLadder — budget, cooldown, loop-stop', () => {
 });
 
 describe('RecoveryLadder — a successful step restores health', () => {
-	test('rung 1 succeeding + a healthy probe → recovered, later rungs never run, budget reset', async () => {
+	test('rung 1 succeeding + a healthy probe → recovered, later rungs never run, budget clears after stability window', async () => {
 		const calls: StepCalls = { nmCycle: 0, mmCycle: 0, reset: 0 };
 		const ladder = new RecoveryLadder({
 			actor: new ModemActor(),
 			steps: countingSteps({ status: 'applied', reason: 'nm reactivated' }, calls),
+			config: {
+				...allowAll(),
+				budget: { maxAttempts: 2, cooldownMs: 1000, stabilityWindowMs: 10_000 },
+			},
 		});
 		const outcome = await ladder.run(
 			ENABLED,
-			makeRequest({ probeHealthy: () => Promise.resolve(true) }),
+			makeRequest({ now: epochMillis(0), probeHealthy: () => Promise.resolve(true) }),
 		);
 		expect(outcome.kind).toBe('recovered');
 		expect(calls.nmCycle).toBe(1);
 		expect(calls.mmCycle).toBe(0);
 		expect(calls.reset).toBe(0);
-		expect(ladder.budgetStateFor('slot:a').attempts).toBe(0);
 		expect(outcome.degraded).toBe(false);
+		// Attempt stays counted until the modem remains healthy past stabilityWindowMs.
+		expect(ladder.budgetStateFor('slot:a').attempts).toBe(1);
+
+		// Healthy check before window elapses does not clear yet.
+		await ladder.run(
+			ENABLED,
+			makeRequest({
+				attribution: 'indeterminate',
+				now: epochMillis(9_999),
+				probeHealthy: () => Promise.resolve(true),
+			}),
+		);
+		expect(ladder.budgetStateFor('slot:a').attempts).toBe(1);
+
+		// Healthy check at stabilityWindowMs clears the counter.
+		await ladder.run(
+			ENABLED,
+			makeRequest({
+				attribution: 'indeterminate',
+				now: epochMillis(10_000),
+				probeHealthy: () => Promise.resolve(true),
+			}),
+		);
+		expect(ladder.budgetStateFor('slot:a').attempts).toBe(0);
+	});
+
+	test('a modem that recovers briefly and keeps faulting still hits loop-stop', async () => {
+		const calls: StepCalls = { nmCycle: 0, mmCycle: 0, reset: 0 };
+		const ladder = new RecoveryLadder({
+			actor: new ModemActor(),
+			steps: countingSteps({ status: 'applied', reason: 'nm reactivated' }, calls),
+			config: {
+				...allowAll(),
+				budget: { maxAttempts: 2, cooldownMs: 1000, stabilityWindowMs: 60_000 },
+			},
+		});
+		const r1 = await ladder.run(
+			ENABLED,
+			makeRequest({ now: epochMillis(0), probeHealthy: () => Promise.resolve(true) }),
+		);
+		const r2 = await ladder.run(
+			ENABLED,
+			makeRequest({ now: epochMillis(5_000), probeHealthy: () => Promise.resolve(true) }),
+		);
+		const r3 = await ladder.run(
+			ENABLED,
+			makeRequest({ now: epochMillis(10_000), probeHealthy: () => Promise.resolve(true) }),
+		);
+		expect(r1.kind).toBe('recovered');
+		expect(r2.kind).toBe('recovered');
+		expect(r3.kind).toBe('loop-stop');
+		expect(r3.degraded).toBe(true);
+		expect(calls.nmCycle).toBe(2);
 	});
 });
 
@@ -193,21 +249,59 @@ describe('RecoveryLadder — rung 4 (power) is always unsupported', () => {
 });
 
 describe('RecoveryLadder — interlock blocks disruption', () => {
-	test('a denying interlock stops the ladder before any step fires', async () => {
+	test('a denying interlock stops the ladder before any step fires without spending budget', async () => {
 		const calls: StepCalls = { nmCycle: 0, mmCycle: 0, reset: 0 };
-		const denying: LifecycleInterlock = {
-			canDisrupt: () => Promise.resolve({ allow: false, reason: 'modem is streaming' }),
+		let allow = false;
+		const interlock: LifecycleInterlock = {
+			canDisrupt: () =>
+				Promise.resolve(allow ? { allow: true } : { allow: false, reason: 'modem is streaming' }),
 		};
 		const ladder = new RecoveryLadder({
 			actor: new ModemActor(),
 			steps: countingSteps({ status: 'applied', reason: 'x' }, calls),
-			interlock: denying,
+			interlock,
+			config: { ...allowAll(), budget: { maxAttempts: 2, cooldownMs: 1000 } },
 		});
-		const outcome = await ladder.run(ENABLED, makeRequest());
-		expect(outcome.kind).toBe('interlock-blocked');
+		for (const t of [0, 2000, 4000]) {
+			const blocked = await ladder.run(ENABLED, makeRequest({ now: epochMillis(t) }));
+			expect(blocked.kind).toBe('interlock-blocked');
+			expect(blocked.steps[0]?.status).toBe('blocked');
+			expect(blocked.reason).toContain('streaming');
+		}
 		expect(calls.nmCycle).toBe(0);
-		expect(outcome.steps[0]?.status).toBe('blocked');
-		expect(outcome.reason).toContain('streaming');
+		expect(ladder.budgetStateFor('slot:a').attempts).toBe(0);
+		expect(ladder.budgetStateFor('slot:a').degraded).toBe(false);
+
+		allow = true;
+		const recovered = await ladder.run(
+			ENABLED,
+			makeRequest({ now: epochMillis(4500), probeHealthy: () => Promise.resolve(true) }),
+		);
+		expect(recovered.kind).toBe('recovered');
+		expect(calls.nmCycle).toBe(1);
+	});
+
+	test('interlock denying after rung 1 already ran still counts the attempt', async () => {
+		const calls: StepCalls = { nmCycle: 0, mmCycle: 0, reset: 0 };
+		let checks = 0;
+		const interlock: LifecycleInterlock = {
+			canDisrupt: () => {
+				checks += 1;
+				return Promise.resolve(
+					checks === 1 ? { allow: true } : { allow: false, reason: 'stream started' },
+				);
+			},
+		};
+		const ladder = new RecoveryLadder({
+			actor: new ModemActor(),
+			steps: countingSteps({ status: 'failed', reason: 'nm failed' }, calls),
+			interlock,
+		});
+		const outcome = await ladder.run(ENABLED, makeRequest({ now: epochMillis(0) }));
+		expect(outcome.kind).toBe('interlock-blocked');
+		expect(calls.nmCycle).toBe(1);
+		expect(calls.mmCycle).toBe(0);
+		expect(ladder.budgetStateFor('slot:a').attempts).toBe(1);
 	});
 });
 

@@ -19,9 +19,10 @@ import {
 	beginAttempt,
 	DEFAULT_RECOVERY_BUDGET,
 	INITIAL_BUDGET_STATE,
-	markRecovered,
 	type RecoveryBudget,
 	type RecoveryBudgetState,
+	recordRecovery,
+	settleRecovery,
 } from './recovery-budget';
 
 export const LADDER_ORDER = ['nmCycle', 'mmCycle', 'reset', 'powerCycle'] as const;
@@ -164,6 +165,7 @@ export class RecoveryLadder {
 		}
 		// GATE 2 — attribution. Only a confident modem-fault may ever be disruptive.
 		if (attribution !== 'modem-fault') {
+			await this.#settleIfHealthy(request);
 			return this.#end(
 				'not-attributed',
 				request,
@@ -171,7 +173,9 @@ export class RecoveryLadder {
 				`attribution '${attribution}' is never disruptive`,
 			);
 		}
-		// GATE 3 — budget / cooldown / loop-stop.
+		// GATE 3 — budget / cooldown / loop-stop. Pre-checked before consulting the
+		// interlock, and committed only once the interlock permits the first rung so a
+		// blocked run never consumes an attempt.
 		const decision = beginAttempt(this.budgetStateFor(stableKey), this.#config.budget, request.now);
 		if (decision.kind === 'loop-stop') {
 			this.#states.set(stableKey, decision.state);
@@ -185,15 +189,26 @@ export class RecoveryLadder {
 		if (decision.kind === 'cooldown') {
 			return this.#end('cooldown', request, [], 'within cooldown window — attempt refused');
 		}
-		this.#states.set(stableKey, decision.state);
 
 		return this.#runRungs(request);
+	}
+
+	async #settleIfHealthy(request: RecoveryRequest): Promise<void> {
+		const current = this.#states.get(request.stableKey);
+		if (current === undefined || current.degraded || current.recoveredAt === undefined) {
+			return;
+		}
+		const settled = settleRecovery(current, this.#config.budget, request.now);
+		if (settled === INITIAL_BUDGET_STATE && (await request.probeHealthy())) {
+			this.#states.delete(request.stableKey);
+		}
 	}
 
 	async #runRungs(request: RecoveryRequest): Promise<RecoveryOutcome> {
 		const { stableKey } = request;
 		const context: RecoveryStepContext = { stableKey, modem: request.modem, at: request.now };
 		const steps: RecoveryStepReport[] = [];
+		let attemptCommitted = false;
 
 		for (const rung of LADDER_ORDER) {
 			if (!this.#config[rung].allowDisruptive) {
@@ -211,10 +226,40 @@ export class RecoveryLadder {
 					`interlock blocked '${rung}': ${verdict.reason}`,
 				);
 			}
+			if (!attemptCommitted) {
+				const decision = beginAttempt(
+					this.budgetStateFor(stableKey),
+					this.#config.budget,
+					request.now,
+				);
+				if (decision.kind === 'loop-stop') {
+					this.#states.set(stableKey, decision.state);
+					return this.#end(
+						'loop-stop',
+						request,
+						steps,
+						'recovery budget exhausted — modem marked degraded',
+					);
+				}
+				if (decision.kind === 'cooldown') {
+					return this.#end('cooldown', request, steps, 'within cooldown window — attempt refused');
+				}
+				this.#states.set(stableKey, decision.state);
+				attemptCommitted = true;
+			}
 			const report = await this.#runRung(rung, context);
 			steps.push(report);
 			if (report.status === 'applied' && (await request.probeHealthy())) {
-				this.#states.set(stableKey, markRecovered());
+				const next = recordRecovery(
+					this.budgetStateFor(stableKey),
+					this.#config.budget,
+					request.now,
+				);
+				if (next === INITIAL_BUDGET_STATE) {
+					this.#states.delete(stableKey);
+				} else {
+					this.#states.set(stableKey, next);
+				}
 				return this.#end('recovered', request, steps, `recovered at rung '${rung}'`);
 			}
 		}

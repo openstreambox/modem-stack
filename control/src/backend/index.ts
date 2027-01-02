@@ -193,6 +193,8 @@ export {
 	markRecovered,
 	type RecoveryBudget,
 	type RecoveryBudgetState,
+	recordRecovery,
+	settleRecovery,
 } from './recovery-budget';
 export {
 	DEFAULT_LADDER_CONFIG,
