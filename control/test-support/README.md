@@ -78,6 +78,23 @@ hardware is visible at all.
   fixture's resource counts deterministic.
 - `matrix-report.ts` — writes the summary artifact to the gitignored `test-results/`.
 
+## `recovery-fleet/`: several modems on one box, one of them broken
+
+For tests about what recovering one modem does to the others.
+
+- `simulated-box.ts`: modems on ONE in-memory ModemManager (the `conformance/mm-transport.ts`
+  double). Each has a data link, a way to break, and a log of everything done to it.
+- `recovery-host.ts`: a reference host loop on the real observer, identity ladder,
+  attribution, recovery ladder and per-modem queue. Its steps look a modem's path up by
+  stable key at the moment of the call, because the path in the request can name a
+  neighbour by then.
+- `virtual-clock.ts`: time that moves only when a test moves it, so an hour of retries takes
+  milliseconds and the result does not depend on how busy the machine is.
+
+How long each model is away was measured on a bench with a good signal. What modems do to
+each other through a shared supply, a USB hub or the radio is not simulated; that takes the
+hardware.
+
 ## Running
 
 ```sh
