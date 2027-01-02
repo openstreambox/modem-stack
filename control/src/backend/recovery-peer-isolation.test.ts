@@ -319,20 +319,21 @@ describe('the checks can fail', () => {
 	});
 });
 
-describe('known gaps in the retry limit', () => {
-	test.failing('a modem that keeps breaking again after a good reset is stopped too', async () => {
-		const { box, rm520 } = await threeModems();
+describe('retry limit with flapping modems and interlocks', () => {
+	test('a modem that keeps breaking again after a good reset is stopped too', async () => {
+		const { box, host, rm520, dell, fm350 } = await threeModems();
 
 		box.break(rm520, { kind: 'cured-for', ms: MINUTE });
 		await box.clock.advance(HOUR);
 
-		// Every return to health empties the counter, so the limit is never reached.
 		expect(resets(rm520)).toHaveLength(DEFAULT_RECOVERY_BUDGET.maxAttempts);
+		expect(host.ladder.budgetStateFor(rm520.stableKey).degraded).toBe(true);
+		expectUntouched(host, dell, fm350);
 	});
 
-	test.failing('a run the interlock blocked does not use up an attempt', async () => {
+	test('a run the interlock blocked does not use up an attempt', async () => {
 		let streaming = true;
-		const { box, rm520 } = await threeModems(() => ({
+		const { box, host, rm520, dell, fm350 } = await threeModems(() => ({
 			interlock: {
 				canDisrupt: () =>
 					Promise.resolve(
@@ -346,8 +347,10 @@ describe('known gaps in the retry limit', () => {
 		streaming = false;
 		await box.clock.advance(HOUR);
 
-		// Two blocked runs mark it degraded, and nothing recovers it after the stream.
 		expect(rm520.carriesData).toBe(true);
+		expect(resets(rm520)).toHaveLength(1);
+		expect(host.ladder.budgetStateFor(rm520.stableKey)).toEqual(INITIAL_BUDGET_STATE);
+		expectUntouched(host, dell, fm350);
 	});
 });
 
