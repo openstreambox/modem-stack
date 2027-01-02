@@ -91,8 +91,8 @@ modem-stack/
 ```
 
 `control/` and `cli/` form a single **Bun** workspace (Bun 1.4.4, strict TypeScript 7.0.2,
-Biome via `@ceralive/biome-config`). `packaging/` is built in a trixie container — the suite
-the device image runs.
+Biome 2.6.6 configured in [`biome.json`](biome.json)). `packaging/` is built in a trixie
+container to match the device image.
 The two AST-backed source-shape guard tests use the test-only TypeScript 6 compiler-API
 compatibility package; workspace typechecking and package emit remain TypeScript 7.
 

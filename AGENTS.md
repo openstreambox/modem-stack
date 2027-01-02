@@ -67,7 +67,7 @@ Do not run release or package-build commands for a documentation-only change.
 | Huawei router | [HiLink](docs/agents/huawei-hilink-provider-todo-24.md) |
 | ZTE router | [GOFORM](docs/agents/zte-goform-provider-todo-25.md) |
 | Qualcomm router and QMI fences | [UFI/HIMI](docs/agents/ufi-himi-provider-todo-26-read-only-plus-the-qualcomm-pro.md) |
-| Build toolchain | [Toolchain](docs/agents/workspace-toolchain.md) |
+| Build toolchain and repo-owned `biome.json` | [Toolchain](docs/agents/workspace-toolchain.md) |
 | `.github/workflows/` and upstream watch | [CI/CD](docs/agents/ci-cd.md) |
 | Documentation changes | [Docs discipline](docs/agents/docs-discipline-rule-a.md) |
 

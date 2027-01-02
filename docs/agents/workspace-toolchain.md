@@ -21,7 +21,8 @@ before proposing a rewrite or extending the telemetry surface:
 - **AST guard compatibility:** `@typescript/typescript6` is a test-only compiler-API shim for
   source-shape guards. TypeScript 7's native `tsc` remains the workspace checker and emitted
   package compiler; the shim never reaches `control/dist` or the published tarball.
-- **Biome** via `@ceralive/biome-config` (repo-root `biome.json` extends it). `bun run lint`.
+- **Biome 2.6.6** uses the repo-root `biome.json` for lint rules, formatting, import sorting
+  and file selection. Run `bun run lint` from the repository root.
 - **Bun test** (`bun test`) discovers `*.test.ts` across both members.
 - **Node 26** for the standalone consumer fixtures (`control/fixtures/`). Point
   `CERALIVE_NODE_BIN` at a Node 26 binary if it is not first on `PATH`.
